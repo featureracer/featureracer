@@ -8,6 +8,8 @@
     "externalCliAgents": false
   },
   "intake": {
+    "licensePolicyMode": "always_clean_room",
+    "retainLegalEvidence": true,
     "allowedSourceKinds": ["synthetic_fixture", "internal_prd", "customer_feedback", "public_docs"],
     "maxSignalBytes": 32768,
     "trackedSources": [
@@ -16,6 +18,7 @@
         "label": "Reference API Gateway Alpha",
         "repoOrProductUrl": "https://docs.example.com/gateway-alpha",
         "licenseClass": "proprietary_or_other",
+        "spdxLicense": "NOASSERTION",
         "ingestionMode": "public_behavioral_only",
         "enabled": true,
         "publicDocsUrls": ["https://docs.example.com/gateway-alpha/rate-limits"]
@@ -25,6 +28,7 @@
         "label": "Reference Edge Proxy Beta",
         "repoOrProductUrl": "https://docs.example.com/edge-beta",
         "licenseClass": "proprietary_or_other",
+        "spdxLicense": "NOASSERTION",
         "ingestionMode": "public_behavioral_only",
         "enabled": true,
         "publicDocsUrls": ["https://docs.example.com/edge-beta/retry-headers"]

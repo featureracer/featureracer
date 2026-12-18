@@ -274,3 +274,83 @@ test("SyntheticCodingAgent implements src/tool-approval.js with passing node:tes
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("SyntheticCodingAgent implements schedule-store, context-monitor, and provider-registry cleanly", async () => {
+  const cases = [
+    {
+      intelId: "intel-schedule-store",
+      title: "Scheduled workflow registry",
+      targetModule: "src/schedule-store.js",
+      exportLine: 'export { createScheduleStore } from "./schedule-store.js";',
+      testPath: "test/schedule-store.test.js",
+    },
+    {
+      intelId: "intel-context-monitor",
+      title: "Per-agent context window monitor",
+      targetModule: "src/context-monitor.js",
+      exportLine: 'export { createContextMonitor } from "./context-monitor.js";',
+      testPath: "test/context-monitor.test.js",
+    },
+    {
+      intelId: "intel-provider-registry",
+      title: "Local and custom provider registry",
+      targetModule: "src/provider-registry.js",
+      exportLine: 'export { createProviderRegistry } from "./provider-registry.js";',
+      testPath: "test/provider-registry.test.js",
+    },
+  ];
+
+  const workDir = mkdtempSync(join(tmpdir(), "featureracer-runtime-templates-"));
+  try {
+    writeFileSync(join(workDir, "package.json"), JSON.stringify({ type: "module" }), "utf8");
+    const keys = generateSigningKeyPair();
+    const registry = new AgentRegistry();
+    registry.register(new SyntheticCodingAgent());
+
+    for (const item of cases) {
+      const signal: IntelligenceSignal = {
+        schemaVersion: "1.0.0",
+        intelId: item.intelId,
+        sourceKind: "synthetic_fixture",
+        sourceLabel: "synthetic-runtime-test",
+        collectedAt: "2026-12-18T12:00:00.000Z",
+        title: item.title,
+        problemStatement: "Provide standalone local-first runtime module.",
+        desiredCapabilities: ["Implement deterministic validation and unit tests"],
+        targetModuleHint: item.targetModule,
+      };
+      const spec = draftCleanRoomSpec(signal, DEFAULT_POLICY);
+      const handoff = signHandoff({
+        spec,
+        approval: {
+          actor: "maintainer",
+          actorType: "User",
+          approvedAt: "2026-12-18T12:00:00.000Z",
+        },
+        policy: DEFAULT_POLICY,
+        privateKeyPem: keys.privateKeyPem,
+      });
+      const result = await registry.execute("synthetic", {
+        runId: `run-${item.intelId}`,
+        handoff,
+        workspacePath: workDir,
+        policy: DEFAULT_POLICY,
+        timeoutMs: 5000,
+      });
+      assert.ok(result.changedFiles.includes(item.targetModule));
+      assert.ok(result.changedFiles.includes(item.testPath));
+    }
+
+    writeFileSync(
+      join(workDir, "src", "index.js"),
+      `${cases.map((c) => c.exportLine).join("\n")}\n`,
+      "utf8",
+    );
+    execFileSync(process.execPath, ["--test", ...cases.map((c) => join(workDir, c.testPath))], {
+      cwd: workDir,
+      encoding: "utf8",
+    });
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

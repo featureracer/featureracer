@@ -9,7 +9,7 @@ Policies are validated against `schemas/policy.schema.json` by `parsePolicy` in 
 - When `approvals.mode` is `"approval_required"`, `approvals.requireHumanApproval` must be `true`.
 - When `features.paidModelCalls` is `false`, `agents.maxBudgetUsd` must be `0`.
 - `approvals.automationPrincipal`, `approvals.allowedApprovers`, `github.allowedRepos`, and `agents.allowedCliBinaries` cannot contain `*` wildcards.
-- `intake.trackedSources` cannot have duplicate `sourceId` values or tainted repository/blob URLs, and `ingestionMode: "licensed_oss_reference"` is rejected unless BOTH `licenseClass === "permissive_oss"` AND `features.sourceCodeResearch === true`.
+- `intake.trackedSources` cannot have duplicate `sourceId` values or tainted repository/blob URLs, and `ingestionMode: "licensed_oss_reference"` is rejected unless `intake.licensePolicyMode === "license_aware"`, `features.sourceCodeResearch === true`, `licenseClass === "permissive_oss"`, and `spdxLicense` is an allowlisted permissive SPDX identifier. See [license-governance.md](license-governance.md).
 - Policy objects cannot embed secret literals.
 
 ## Section Reference
@@ -26,9 +26,11 @@ Policies are validated against `schemas/policy.schema.json` by `parsePolicy` in 
 
 ### `intake`
 
+- `licensePolicyMode`: `"always_clean_room"` (forces clean-room on all tracked sources regardless of license) or `"license_aware"` (allows permissive OSS reference reuse only when `features.sourceCodeResearch === true` and attribution notice rules pass).
+- `retainLegalEvidence`: When `true`, records `license_evaluated` compliance entries in `ProvenanceLedger`.
 - `allowedSourceKinds`: Allowed signal categories (`synthetic_fixture`, `internal_prd`, `customer_feedback`, `public_docs`, `live_web_scrape`, `competitor_source_code`).
 - `maxSignalBytes`: Maximum canonical JSON byte size (`1024..262144`).
-- `trackedSources`: Optional array of tracked reference products (`sourceId`, `label`, `repoOrProductUrl`, `licenseClass`, `ingestionMode`, `enabled`, `publicDocsUrls`).
+- `trackedSources`: Optional array of tracked reference products (`sourceId`, `label`, `repoOrProductUrl`, `licenseClass`, `spdxLicense`, `ingestionMode`, `enabled`, `publicDocsUrls`).
 
 ### `approvals`
 

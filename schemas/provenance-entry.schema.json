@@ -29,6 +29,7 @@
       "type": "string",
       "enum": [
         "intel_ingested",
+        "license_evaluated",
         "spec_drafted",
         "spec_approved",
         "spec_rejected",

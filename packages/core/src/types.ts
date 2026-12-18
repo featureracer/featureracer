@@ -10,6 +10,8 @@ export type ProviderName = "synthetic" | "openai-compatible" | "anthropic" | "ex
 
 export type LicenseClass = "permissive_oss" | "copyleft_oss" | "proprietary_or_other" | "unknown";
 
+export type LicensePolicyMode = "always_clean_room" | "license_aware";
+
 export type IngestionMode = "public_behavioral_only" | "licensed_oss_reference";
 
 export type TrackedProductSource = {
@@ -17,6 +19,7 @@ export type TrackedProductSource = {
   label: string;
   repoOrProductUrl: string;
   licenseClass: LicenseClass;
+  spdxLicense?: string;
   ingestionMode: IngestionMode;
   enabled: boolean;
   publicDocsUrls?: string[];
@@ -36,6 +39,8 @@ export type FeatureRacerPolicy = {
   schemaVersion: "1.0.0";
   features: FeatureFlags;
   intake: {
+    licensePolicyMode: LicensePolicyMode;
+    retainLegalEvidence: boolean;
     allowedSourceKinds: SourceKind[];
     maxSignalBytes: number;
     trackedSources?: TrackedProductSource[];
@@ -174,6 +179,7 @@ export type VerificationReceipt = {
 
 export type ProvenanceStage =
   | "intel_ingested"
+  | "license_evaluated"
   | "spec_drafted"
   | "spec_approved"
   | "spec_rejected"

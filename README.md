@@ -10,9 +10,11 @@
 
 <p align="center">
   <a href="docs/clean-room-methodology.md">Clean-Room Architecture</a> ·
+  <a href="docs/license-governance.md">License Governance</a> ·
   <a href="docs/reference-catalog.md">Reference Catalog</a> ·
   <a href="docs/configuration.md">Policy & Modes</a> ·
   <a href="docs/github-bot.md">GitHub Bot & Action</a> ·
+  <a href="docs/live-onboarding.md">Live Onboarding</a> ·
   <a href="SECURITY.md">Security Model</a>
 </p>
 
@@ -74,8 +76,8 @@ pnpm run demo
 ## CLI Reference
 
 ```sh
-# Initialize local policy and 0600 Ed25519 signing keys
-node dist/cli.js init --dir .featureracer
+# Initialize local policy, license mode, approval mode, and 0600 Ed25519 signing keys
+node dist/cli.js init --dir .featureracer --license-mode always_clean_room --approval-mode automated
 
 # Validate policy invariants, approval mode, and tracked sources
 node dist/cli.js policy check --config config/featureracer.default.json

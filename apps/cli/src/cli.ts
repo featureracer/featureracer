@@ -74,7 +74,7 @@ function printUsage(): void {
   console.log(`Feature Racer CLI
 
 Usage:
-  featureracer init --dir <dir>
+  featureracer init --dir <dir> [--license-mode <always_clean_room|license_aware>] [--approval-mode <automated|approval_required>]
   featureracer policy check [--config <path>]
   featureracer intake --intel <path> [--config <path>] --out <path> [--ledger <path>]
   featureracer approve --spec <path> --approver <actor> [--actor-type <User|Automation>] --key <pem> [--config <path>] --out <path> [--reason <text>] [--ledger <path>]
@@ -97,14 +97,34 @@ async function main(): Promise<number> {
   if (cmd === "init") {
     const { values } = parseOptionArgs(argv.slice(1), {
       dir: { type: "string" },
+      "license-mode": { type: "string" },
+      "approval-mode": { type: "string" },
     });
     if (typeof values.dir !== "string" || !values.dir) {
       throw new CliUsageError("Missing required --dir <dir>.");
     }
+    const licenseMode =
+      typeof values["license-mode"] === "string" ? values["license-mode"] : "always_clean_room";
+    if (licenseMode !== "always_clean_room" && licenseMode !== "license_aware") {
+      throw new CliUsageError(
+        'Invalid --license-mode (expected "always_clean_room" or "license_aware").',
+      );
+    }
+    const approvalMode =
+      typeof values["approval-mode"] === "string" ? values["approval-mode"] : "automated";
+    if (approvalMode !== "automated" && approvalMode !== "approval_required") {
+      throw new CliUsageError(
+        'Invalid --approval-mode (expected "automated" or "approval_required").',
+      );
+    }
+
     const targetDir = resolve(values.dir);
     mkdirSync(targetDir, { recursive: true });
     const keys = writeKeyPairFiles(join(targetDir, "keys"), "handoff");
     const policy = structuredClone(DEFAULT_POLICY);
+    policy.intake.licensePolicyMode = licenseMode;
+    policy.approvals.mode = approvalMode;
+    policy.approvals.requireHumanApproval = approvalMode === "approval_required";
     policy.approvals.trustedKeyIds = [keys.keyId];
     const configPath = join(targetDir, "featureracer.policy.json");
     writeFileSync(configPath, `${JSON.stringify(policy, null, 2)}\n`, "utf8");
@@ -113,6 +133,8 @@ async function main(): Promise<number> {
         {
           initialized: true,
           configPath,
+          licensePolicyMode: policy.intake.licensePolicyMode,
+          approvalMode: policy.approvals.mode,
           keyId: keys.keyId,
           publicKeyPath: keys.publicKeyPath,
           privateKeyPath: keys.privateKeyPath,
@@ -136,6 +158,8 @@ async function main(): Promise<number> {
         {
           valid: true,
           policyDigest,
+          licensePolicyMode: policy.intake.licensePolicyMode,
+          retainLegalEvidence: policy.intake.retainLegalEvidence,
           approvalMode: policy.approvals.mode,
           trackedSources: policy.intake.trackedSources?.length ?? 0,
           features: policy.features,

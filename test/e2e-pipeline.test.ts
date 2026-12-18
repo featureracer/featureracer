@@ -95,7 +95,7 @@ test("end-to-end clean-room pipeline engineers, tests, and verifies feature in i
     const keyMap = new Map([[keys.keyId, keys.publicKeyPem]]);
     assert.deepEqual(ledger.verify(keyMap), { valid: true, errors: [] });
     const manifest = buildProvenanceManifest(ledger.all(), runId);
-    assert.equal(manifest.entryCount, 7);
+    assert.equal(manifest.entryCount, 8);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
@@ -161,6 +161,11 @@ test("runAutomated processes multi-source signals end-to-end with private releas
   assert.equal(ingested[0]?.metadata?.releaseTag, "v2.4.0");
   assert.equal(ingested[1]?.metadata?.trackedSourceId, "ref-gateway-beta");
   assert.equal(ingested[1]?.metadata?.releaseTag, "v1.9.2");
+  const licenseChecks = ledger
+    .queryByRunId(result.runId)
+    .filter((e) => e.stage === "license_evaluated");
+  assert.equal(licenseChecks.length, 2);
+  assert.equal(licenseChecks[0]?.metadata?.effectiveMode, "clean_room_required");
   assert.deepEqual(ledger.verify(new Map([[keys.keyId, keys.publicKeyPem]])), {
     valid: true,
     errors: [],

@@ -7,6 +7,7 @@ import {
   scanSecrets,
   validateAgainstSchema,
 } from "@featureracer/core";
+import { PERMISSIVE_SPDX_LICENSES } from "./license-governance.ts";
 
 export function computePolicyDigest(policy: FeatureRacerPolicy): string {
   return digestValue(policy);
@@ -65,13 +66,22 @@ export function parsePolicy(raw: unknown): {
       );
     }
 
-    if (
-      source.ingestionMode === "licensed_oss_reference" &&
-      (source.licenseClass !== "permissive_oss" || !policy.features.sourceCodeResearch)
-    ) {
-      invariantErrors.push(
-        `Tracked source "${source.sourceId}" cannot use licensed_oss_reference unless licenseClass is permissive_oss and features.sourceCodeResearch is true`,
-      );
+    if (source.ingestionMode === "licensed_oss_reference") {
+      if (policy.intake.licensePolicyMode !== "license_aware") {
+        invariantErrors.push(
+          `Tracked source "${source.sourceId}" cannot use licensed_oss_reference when intake.licensePolicyMode is "always_clean_room"`,
+        );
+      }
+      if (
+        source.licenseClass !== "permissive_oss" ||
+        !policy.features.sourceCodeResearch ||
+        !source.spdxLicense ||
+        !PERMISSIVE_SPDX_LICENSES.has(source.spdxLicense)
+      ) {
+        invariantErrors.push(
+          `Tracked source "${source.sourceId}" cannot use licensed_oss_reference unless licenseClass is permissive_oss, spdxLicense is an allowlisted permissive SPDX ID, and features.sourceCodeResearch is true`,
+        );
+      }
     }
   }
 

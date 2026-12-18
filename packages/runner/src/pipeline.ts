@@ -21,6 +21,7 @@ import {
   computePolicyDigest,
   evaluateApproval,
   evaluateIntelligenceIntake,
+  resolveSourceLicenseRule,
 } from "@featureracer/policy";
 import { ProvenanceLedger } from "@featureracer/provenance";
 import { IsolatedSandbox } from "./sandbox.ts";
@@ -129,6 +130,32 @@ export class FeatureRacerPipeline {
           ...(signal.releaseTag ? { releaseTag: signal.releaseTag } : {}),
         },
       });
+
+      if (signal.trackedSourceId) {
+        const trackedSource = this.policy.intake.trackedSources?.find(
+          (s) => s.sourceId === signal.trackedSourceId,
+        );
+        if (trackedSource) {
+          const licenseResolution = resolveSourceLicenseRule(this.policy, trackedSource);
+          if (licenseResolution.legalEvidenceRequired || this.policy.intake.retainLegalEvidence) {
+            this.ledger.append({
+              runId,
+              stage: "license_evaluated",
+              outcome: "allowed",
+              actor: "policy-license-governance",
+              policyDigest: this.policyDigest,
+              inputDigests: [intelDigest],
+              outputDigest: digestValue(licenseResolution),
+              signingKeyPem: options?.signingKeyPem,
+              metadata: {
+                ...licenseResolution,
+                ...(signal.releaseTag ? { releaseTag: signal.releaseTag } : {}),
+              },
+            });
+          }
+        }
+      }
+
       intelDigests.push(intelDigest);
     }
 

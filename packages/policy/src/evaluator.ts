@@ -12,6 +12,7 @@ import {
   scanSecrets,
   validateAgainstSchema,
 } from "@featureracer/core";
+import type { EffectiveImplementationMode } from "./license-governance.ts";
 import { computePolicyDigest } from "./loader.ts";
 
 function allow(code: string, policyDigest: string, reasons: string[] = []): PolicyDecision {
@@ -258,11 +259,18 @@ export type PatchFileReport = {
   addedContent: string;
 };
 
+export type PatchLicenseContext = {
+  effectiveMode: EffectiveImplementationMode;
+  attributionNoticeRequired: boolean;
+  spdxLicense?: string;
+};
+
 export function evaluatePatch(
   policy: FeatureRacerPolicy,
   patch: {
     files: PatchFileReport[];
     diffBytes: number;
+    licenseContext?: PatchLicenseContext;
   },
 ): PolicyDecision {
   const policyDigest = computePolicyDigest(policy);
@@ -282,6 +290,8 @@ export function evaluatePatch(
     );
   }
 
+  const isPermissiveReuse = patch.licenseContext?.effectiveMode === "permissive_oss_reuse";
+
   for (const file of patch.files) {
     if (isProtectedPath(file.path)) {
       reasons.push(`Modified protected path "${file.path}".`);
@@ -294,13 +304,38 @@ export function evaluatePatch(
     for (const finding of scanSecrets(file.addedContent)) {
       reasons.push(`Secret (${finding.rule}) in "${file.path}": ${finding.preview}`);
     }
-    for (const finding of scanCleanRoomTaint(file.addedContent, { allowSourceCode: true })) {
-      reasons.push(`Clean-room violation (${finding.rule}) in "${file.path}": ${finding.preview}`);
+    if (!isPermissiveReuse) {
+      for (const finding of scanCleanRoomTaint(file.addedContent, { allowSourceCode: true })) {
+        reasons.push(
+          `Clean-room violation (${finding.rule}) in "${file.path}": ${finding.preview}`,
+        );
+      }
+      for (const finding of scanDownstreamMentions(
+        file.addedContent,
+        policy.intake.trackedSources,
+      )) {
+        reasons.push(
+          `Downstream competitor mention (${finding.rule}) in "${file.path}": ${finding.preview}`,
+        );
+      }
     }
-    for (const finding of scanDownstreamMentions(file.addedContent, policy.intake.trackedSources)) {
-      reasons.push(
-        `Downstream competitor mention (${finding.rule}) in "${file.path}": ${finding.preview}`,
-      );
+  }
+
+  if (
+    isPermissiveReuse &&
+    patch.licenseContext?.attributionNoticeRequired &&
+    patch.licenseContext.spdxLicense
+  ) {
+    const requiredSpdx = patch.licenseContext.spdxLicense;
+    const hasNoticeFile = patch.files.some(
+      (f) =>
+        (f.path === "THIRD_PARTY_NOTICES.md" || f.path === "NOTICE") &&
+        f.addedContent.includes(requiredSpdx),
+    );
+    if (!hasNoticeFile) {
+      return deny("MISSING_LICENSE_ATTRIBUTION", policyDigest, [
+        `Permissive OSS code reuse (${requiredSpdx}) requires a THIRD_PARTY_NOTICES.md or NOTICE entry containing "${requiredSpdx}".`,
+      ]);
     }
   }
 

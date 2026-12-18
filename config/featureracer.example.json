@@ -8,6 +8,8 @@
     "externalCliAgents": false
   },
   "intake": {
+    "licensePolicyMode": "license_aware",
+    "retainLegalEvidence": true,
     "allowedSourceKinds": ["synthetic_fixture", "internal_prd", "customer_feedback", "public_docs"],
     "maxSignalBytes": 65536,
     "trackedSources": [
@@ -16,6 +18,7 @@
         "label": "Reference API Gateway Alpha",
         "repoOrProductUrl": "https://docs.example.com/gateway-alpha",
         "licenseClass": "proprietary_or_other",
+        "spdxLicense": "NOASSERTION",
         "ingestionMode": "public_behavioral_only",
         "enabled": true
       }

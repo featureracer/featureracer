@@ -12,6 +12,7 @@ import {
   evaluateSpecDraft,
   loadPolicyFromFile,
   parsePolicy,
+  resolveSourceLicenseRule,
 } from "@featureracer/policy";
 
 const approvedSignal = JSON.parse(
@@ -223,4 +224,100 @@ test("approval modes, downstream mention scans, agent run, patch, and publish fa
     }).allowed,
     false,
   );
+});
+
+test("license governance resolves always_clean_room vs license_aware and enforces attribution notices", () => {
+  const mitSource = {
+    sourceId: "mit-ref",
+    label: "Permissive Tool",
+    repoOrProductUrl: "https://example.com/mit-tool",
+    licenseClass: "permissive_oss" as const,
+    spdxLicense: "MIT",
+    ingestionMode: "licensed_oss_reference" as const,
+    enabled: true,
+  };
+  const bsdZeroSource = {
+    ...mitSource,
+    sourceId: "zerobsd-ref",
+    spdxLicense: "0BSD",
+  };
+  const gplSource = {
+    ...mitSource,
+    sourceId: "gpl-ref",
+    licenseClass: "copyleft_oss" as const,
+    spdxLicense: "GPL-3.0-only",
+    ingestionMode: "public_behavioral_only" as const,
+  };
+  const polyformSource = {
+    ...mitSource,
+    sourceId: "polyform-ref",
+    licenseClass: "proprietary_or_other" as const,
+    spdxLicense: "PolyForm-Noncommercial-1.0.0",
+    ingestionMode: "public_behavioral_only" as const,
+  };
+
+  // always_clean_room overrides even permissive MIT
+  const forcedPolicy = structuredClone(DEFAULT_POLICY);
+  forcedPolicy.features.sourceCodeResearch = true;
+  const forcedRule = resolveSourceLicenseRule(forcedPolicy, mitSource);
+  assert.equal(forcedRule.effectiveMode, "clean_room_required");
+  assert.equal(forcedRule.codeReuseAllowed, false);
+
+  // license_aware allows MIT with mandatory attribution notice
+  const awarePolicy = structuredClone(DEFAULT_POLICY);
+  awarePolicy.intake.licensePolicyMode = "license_aware";
+  awarePolicy.features.sourceCodeResearch = true;
+  const mitRule = resolveSourceLicenseRule(awarePolicy, mitSource);
+  assert.equal(mitRule.effectiveMode, "permissive_oss_reuse");
+  assert.equal(mitRule.codeReuseAllowed, true);
+  assert.equal(mitRule.attributionNoticeRequired, true);
+
+  // 0BSD exempt from notice
+  const zeroRule = resolveSourceLicenseRule(awarePolicy, bsdZeroSource);
+  assert.equal(zeroRule.effectiveMode, "permissive_oss_reuse");
+  assert.equal(zeroRule.attributionNoticeRequired, false);
+
+  // GPL & PolyForm strictly forced clean-room
+  assert.equal(
+    resolveSourceLicenseRule(awarePolicy, gplSource).effectiveMode,
+    "clean_room_required",
+  );
+  assert.equal(
+    resolveSourceLicenseRule(awarePolicy, polyformSource).effectiveMode,
+    "clean_room_required",
+  );
+
+  // evaluatePatch requires THIRD_PARTY_NOTICES.md / NOTICE containing SPDX ID for permissive reuse
+  const missingNotice = evaluatePatch(awarePolicy, {
+    files: [
+      { path: "src/helper.js", status: "added", bytes: 40, addedContent: "export const a = 1;\n" },
+    ],
+    diffBytes: 40,
+    licenseContext: {
+      effectiveMode: "permissive_oss_reuse",
+      attributionNoticeRequired: true,
+      spdxLicense: "MIT",
+    },
+  });
+  assert.equal(missingNotice.allowed, false);
+  assert.equal(missingNotice.code, "MISSING_LICENSE_ATTRIBUTION");
+
+  const withNotice = evaluatePatch(awarePolicy, {
+    files: [
+      { path: "src/helper.js", status: "added", bytes: 40, addedContent: "export const a = 1;\n" },
+      {
+        path: "THIRD_PARTY_NOTICES.md",
+        status: "added",
+        bytes: 60,
+        addedContent: "Includes MIT-licensed reference component (SPDX: MIT).\n",
+      },
+    ],
+    diffBytes: 100,
+    licenseContext: {
+      effectiveMode: "permissive_oss_reuse",
+      attributionNoticeRequired: true,
+      spdxLicense: "MIT",
+    },
+  });
+  assert.equal(withNotice.allowed, true);
 });
