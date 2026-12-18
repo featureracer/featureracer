@@ -165,6 +165,40 @@ function escapeRegExp(text: string): string {
 function extractSourceTokens(trackedSources?: readonly TrackedProductSource[]): string[] {
   if (!trackedSources || trackedSources.length === 0) return [];
   const genericHosts = new Set(["github.com", "gitlab.com", "bitbucket.org", "docs.example.com"]);
+  const genericHostLabels = new Set([
+    "github",
+    "gitlab",
+    "bitbucket",
+    "docs",
+    "www",
+    "example",
+    "com",
+    "org",
+    "net",
+    "dev",
+    "io",
+    "app",
+  ]);
+  const genericSegments = new Set([
+    "product",
+    "products",
+    "docs",
+    "documentation",
+    "releases",
+    "release",
+    "tag",
+    "tags",
+    "blob",
+    "tree",
+    "wiki",
+    "issues",
+    "pulls",
+    "overview",
+    "guide",
+    "guides",
+    "about",
+    "blog",
+  ]);
   const tokens = new Set<string>();
 
   for (const source of trackedSources) {
@@ -175,12 +209,24 @@ function extractSourceTokens(trackedSources?: readonly TrackedProductSource[]): 
       if (!genericHosts.has(parsed.hostname) && parsed.hostname.length >= 4) {
         tokens.add(parsed.hostname);
       }
+      for (const label of parsed.hostname.split(".")) {
+        if (label.length >= 4 && !genericHostLabels.has(label.toLowerCase())) {
+          tokens.add(label);
+        }
+      }
       const segments = parsed.pathname.split("/").filter((s) => s.length >= 4);
-      if (segments.length >= 2) {
-        tokens.add(`${segments[0]}/${segments[1]}`);
+      const [seg0, seg1] = segments;
+      if (
+        seg0 &&
+        seg1 &&
+        !(genericSegments.has(seg0.toLowerCase()) && genericSegments.has(seg1.toLowerCase()))
+      ) {
+        tokens.add(`${seg0}/${seg1}`);
       }
       for (const seg of segments) {
-        if (seg.length >= 5) tokens.add(seg);
+        if (seg.length >= 5 && !genericSegments.has(seg.toLowerCase())) {
+          tokens.add(seg);
+        }
       }
     } catch {
       // Ignore malformed URLs during token extraction; schema/loader rejects them separately.

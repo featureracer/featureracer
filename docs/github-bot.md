@@ -59,3 +59,20 @@ Optional policy section `targetProject` keeps downstream repositories hands-off 
 - `stackResolutionMode`: `"infer_if_empty"` (default) inspects existing repository manifests (`Cargo.toml`, `go.mod`, `build.zig`, `tsconfig.json`, `package.json`, `pyproject.toml`), otherwise checks `basicRequirements` for an explicit language, and otherwise infers from upstream behavioral cues using `languagePreference`. `"explicit"` requires `primaryLanguage`.
 - `languagePreference`: efficiency-first ordered list defaulting to `["rust", "go", "typescript", "javascript", "python"]` (preferring Rust unless pure browser frontend cues appear without native/server/CLI/TUI/desktop/agent signals).
 - `formFactors`, `containerized` (default `true`), `basicRequirements`, `moduleDir`, and `autoBootstrapEmptyRepo` (default `true`): automatically emit a clean workspace scaffold signal before ingesting releases when a repository has no build manifest yet.
+
+## Bot-to-Bot Clean-Room Spec Issue Handoff
+
+Feature Racer can operate purely as the clean-room specification engine and hand work to a peer implementation bot via signed GitHub Issues (`github.issueHandoff`):
+
+```json
+"issueHandoff": {
+  "mode": "github_issue",
+  "labels": ["enhancement", "spec:clean-room"],
+  "peerBotMention": "@hexybot",
+  "trustedPeerBotLogins": ["hexybot[bot]"]
+}
+```
+
+- `phase: publish-spec` verifies the signed handoff, deduplicates against open issues containing `` `specId` ``, renders a clean `[feature]` issue with a base64url canonical JSON Ed25519 envelope comment (`<!-- featureracer-spec-v1:... -->`), and persists `next-upstream-state` to `refs/heads/featureracer-state`.
+- `phase: qa-respond` handles `@featureracer question <spec-id> <question>` comments from humans or explicitly allowlisted `trustedPeerBotLogins` (`Bot` accounts are permitted only for `question`, never `approve`/`reject`/`propose`/`race`/`verify`/`status`), verifies the signed spec if `public-key` is supplied, blocks secrets/taint/external mentions fail-closed, and posts a behavioral-only clarification.
+- `handoffMode: "builtin"` continues to run `intake -> sign -> engineer -> publish -> review` inside Feature Racer unchanged.

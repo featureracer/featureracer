@@ -52,6 +52,15 @@ export function parsePolicy(raw: unknown): {
   if (policy.github.allowedRepos.some((r) => r.includes("*"))) {
     invariantErrors.push("github.allowedRepos cannot contain wildcards");
   }
+  if (policy.github.issueHandoff) {
+    const ih = policy.github.issueHandoff;
+    if (ih.peerBotMention && !ih.peerBotMention.startsWith("@")) {
+      invariantErrors.push('github.issueHandoff.peerBotMention must start with "@"');
+    }
+    if (ih.trustedPeerBotLogins?.some((login) => login.includes("*"))) {
+      invariantErrors.push("github.issueHandoff.trustedPeerBotLogins cannot contain wildcards");
+    }
+  }
   if (policy.agents.allowedCliBinaries.some((b) => b.includes("*"))) {
     invariantErrors.push("agents.allowedCliBinaries cannot contain wildcards");
   }

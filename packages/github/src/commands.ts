@@ -1,6 +1,7 @@
 import { containsUnsafeChars } from "@featureracer/core";
 
-export type BotCommandAction = "propose" | "race" | "approve" | "reject" | "status" | "verify";
+export type BotCommandAction =
+  "propose" | "race" | "approve" | "reject" | "status" | "verify" | "question";
 
 export type ParsedBotCommand = {
   action: BotCommandAction;
@@ -61,6 +62,7 @@ function stripFencedCodeAndQuotes(body: string): string[] {
 export function parseBotCommand(
   event: IssueCommentEvent,
   botMention = "@featureracer",
+  options?: { allowBotSenders?: readonly string[] },
 ): ParsedBotCommand | null {
   if (event.action !== "created") return null;
   const senderLogin = event.sender?.login;
@@ -72,11 +74,18 @@ export function parseBotCommand(
   const issueNumber = event.issue?.number;
   const commentId = event.comment?.id;
 
+  const isHumanSender = senderType === "User" && commentUserType === "User";
+  const isAllowlistedBotSender =
+    senderType === "Bot" &&
+    commentUserType === "Bot" &&
+    typeof senderLogin === "string" &&
+    senderLogin.length > 0 &&
+    Boolean(options?.allowBotSenders?.includes(senderLogin));
+
   if (
     !senderLogin ||
-    senderType !== "User" ||
     !commentUser ||
-    commentUserType !== "User" ||
+    (!isHumanSender && !isAllowlistedBotSender) ||
     senderLogin !== commentUser ||
     !body ||
     !repository ||
@@ -112,16 +121,22 @@ export function parseBotCommand(
       verb !== "approve" &&
       verb !== "reject" &&
       verb !== "status" &&
-      verb !== "verify"
+      verb !== "verify" &&
+      verb !== "question"
     ) {
       return null;
     }
 
+    if (!isHumanSender && verb !== "question") {
+      return null;
+    }
+
     const reasonRaw = parts.slice(2).join(" ").trim();
+    const maxLen = verb === "question" ? 1000 : 500;
     return {
       action: verb,
       targetId,
-      ...(reasonRaw ? { reason: reasonRaw.slice(0, 500) } : {}),
+      ...(reasonRaw ? { reason: reasonRaw.slice(0, maxLen) } : {}),
       actor: commentUser,
       actorType: commentUserType,
       repository,

@@ -13,6 +13,23 @@ export type PostCommentRequest = {
   body: string;
 };
 
+export type CreateIssueRequest = {
+  repository: string;
+  title: string;
+  body: string;
+  labels?: string[];
+};
+
+export type IssueSummary = {
+  number: number;
+  title: string;
+  body: string;
+  state: "open" | "closed";
+  labels: string[];
+  authorLogin: string;
+  url: string;
+};
+
 export type CreateDraftPrRequest = {
   repository: string;
   title: string;
@@ -78,6 +95,8 @@ export type MergePullRequestResult = {
 export type GitHubTransport = {
   readonly mode: "dry_run" | "live";
   postComment(req: PostCommentRequest): Promise<{ dryRun: boolean; id: number; url: string }>;
+  createIssue(req: CreateIssueRequest): Promise<{ dryRun: boolean; number: number; url: string }>;
+  listOpenIssues(repository: string): Promise<IssueSummary[]>;
   createDraftPullRequest(
     req: CreateDraftPrRequest,
   ): Promise<{ dryRun: boolean; number: number; url: string }>;
@@ -87,6 +106,32 @@ export type GitHubTransport = {
   markPullRequestReady(req: MarkReadyRequest): Promise<{ dryRun: boolean; isDraft: boolean }>;
   mergePullRequest(req: MergePullRequestRequest): Promise<MergePullRequestResult>;
 };
+
+type RestIssueJson = {
+  number: number;
+  title?: string;
+  body?: string | null;
+  state?: string;
+  labels?: Array<string | { name?: string }>;
+  user?: { login?: string };
+  html_url?: string;
+  pull_request?: unknown;
+};
+
+function mapRestIssue(raw: RestIssueJson): IssueSummary {
+  const labels = (raw.labels ?? [])
+    .map((label) => (typeof label === "string" ? label : (label.name ?? "")))
+    .filter(Boolean);
+  return {
+    number: raw.number,
+    title: raw.title ?? "",
+    body: raw.body ?? "",
+    state: raw.state === "closed" ? "closed" : "open",
+    labels,
+    authorLogin: raw.user?.login ?? "",
+    url: raw.html_url ?? "",
+  };
+}
 
 type RestPrJson = {
   number: number;
@@ -120,16 +165,26 @@ function mapRestPr(raw: RestPrJson): PullRequestSummary {
 export class DryRunGitHubTransport implements GitHubTransport {
   readonly mode = "dry_run" as const;
   readonly comments: Array<PostCommentRequest & { id: number }> = [];
+  readonly issues: Array<CreateIssueRequest & { number: number; url: string }> = [];
   readonly pullRequests: Array<CreateDraftPrRequest & { number: number }> = [];
   readonly reviews: Array<SubmitReviewRequest & { id: number; approved: boolean }> = [];
   readonly readyPrs: number[] = [];
   readonly mergedPrs: Array<MergePullRequestRequest> = [];
   private readonly policy: FeatureRacerPolicy;
   private seededOpenPrs: PullRequestSummary[];
+  private seededOpenIssues: IssueSummary[];
 
-  constructor(policy: FeatureRacerPolicy, seededOpenPrs: PullRequestSummary[] = []) {
+  constructor(
+    policy: FeatureRacerPolicy,
+    seededOpenPrs: PullRequestSummary[] = [],
+    seededOpenIssues: IssueSummary[] = [],
+  ) {
     this.policy = policy;
     this.seededOpenPrs = seededOpenPrs.map((pr) => ({ ...pr }));
+    this.seededOpenIssues = seededOpenIssues.map((issue) => ({
+      ...issue,
+      labels: [...issue.labels],
+    }));
   }
 
   setSeededOpenPullRequests(prs: PullRequestSummary[]): void {
@@ -154,6 +209,40 @@ export class DryRunGitHubTransport implements GitHubTransport {
       id,
       url: `https://github.com/${req.repository}/issues/${req.issueNumber}#issuecomment-dryrun-${id}`,
     };
+  }
+
+  async createIssue(
+    req: CreateIssueRequest,
+  ): Promise<{ dryRun: boolean; number: number; url: string }> {
+    const decision = evaluatePublish(this.policy, {
+      mode: "dry_run",
+      repository: req.repository,
+      draft: true,
+    });
+    if (!decision.allowed) {
+      throw new Error(`Dry-run issue denied (${decision.code}): ${decision.reasons.join("; ")}`);
+    }
+    const number = this.issues.length + 200;
+    const url = `https://github.com/${req.repository}/issues/${number}`;
+    const labels = [...(req.labels ?? [])];
+    this.issues.push({ ...req, labels, number, url });
+    this.seededOpenIssues.push({
+      number,
+      title: req.title,
+      body: req.body,
+      state: "open",
+      labels,
+      authorLogin: "dry-run-bot",
+      url,
+    });
+    return { dryRun: true, number, url };
+  }
+
+  async listOpenIssues(repository: string): Promise<IssueSummary[]> {
+    if (!this.policy.github.allowedRepos.includes(repository)) {
+      throw new Error(`Repository "${repository}" is not in github.allowedRepos.`);
+    }
+    return this.seededOpenIssues.map((issue) => ({ ...issue, labels: [...issue.labels] }));
   }
 
   async createDraftPullRequest(
@@ -381,6 +470,47 @@ export class RestGitHubTransport implements GitHubTransport {
       "comment post",
     );
     return { dryRun: false, id: json.id, url: json.html_url };
+  }
+
+  async createIssue(
+    req: CreateIssueRequest,
+  ): Promise<{ dryRun: boolean; number: number; url: string }> {
+    this.assertLiveAuthorized(req.repository, true);
+    if (Buffer.byteLength(req.body, "utf8") > this.policy.github.maxCommentBytes) {
+      throw new Error(
+        `Issue body exceeds github.maxCommentBytes (${this.policy.github.maxCommentBytes}).`,
+      );
+    }
+    const payload: { title: string; body: string; labels?: string[] } = {
+      title: sanitizeForDisplay(req.title).slice(0, 240),
+      body: req.body,
+    };
+    if (req.labels && req.labels.length > 0) {
+      payload.labels = req.labels;
+    }
+    const json = await this.requestJson<{ number: number; html_url: string }>(
+      `${this.apiBaseUrl}/repos/${req.repository}/issues`,
+      {
+        method: "POST",
+        headers: this.buildHeaders(),
+        body: JSON.stringify(payload),
+      },
+      "issue create",
+    );
+    return { dryRun: false, number: json.number, url: json.html_url };
+  }
+
+  async listOpenIssues(repository: string): Promise<IssueSummary[]> {
+    this.assertRepoAllowed(repository);
+    const list = await this.requestJson<RestIssueJson[]>(
+      `${this.apiBaseUrl}/repos/${repository}/issues?state=open&per_page=100`,
+      {
+        method: "GET",
+        headers: this.buildHeaders(),
+      },
+      "issue list",
+    );
+    return list.filter((item) => item.pull_request === undefined).map(mapRestIssue);
   }
 
   async createDraftPullRequest(

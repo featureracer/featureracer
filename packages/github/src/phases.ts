@@ -1,21 +1,26 @@
 import {
   type AgentResult,
+  type CleanRoomMessage,
   type CleanRoomSpec,
   digestValue,
   type FeatureRacerPolicy,
   type IntelligenceSignal,
   type ProviderName,
   type SignedHandoff,
+  sanitizeForDisplay,
+  scanCleanRoomTaint,
+  scanDownstreamMentions,
+  scanSecrets,
   sha256Hex,
   type VerificationReceipt,
 } from "@featureracer/core";
-import { verifyHandoff } from "@featureracer/handoff";
+import { sendCleanRoomMessage, verifyHandoff } from "@featureracer/handoff";
 import { computePolicyDigest } from "@featureracer/policy";
 import { buildProvenanceManifest, ProvenanceLedger } from "@featureracer/provenance";
 import { FeatureRacerPipeline } from "@featureracer/runner";
 import type { GitHubTransport } from "./client.ts";
 import { publishBranchFromPatch } from "./git-publish.ts";
-import { renderDraftPrBody } from "./render.ts";
+import { renderDraftPrBody, renderSpecIssueBody, SPEC_ISSUE_MARKER_PREFIX } from "./render.ts";
 
 const MAX_PACKET_BASE64_BYTES = 196_000;
 
@@ -278,4 +283,195 @@ export async function runPublishPhase(input: {
     body,
     draft: true,
   });
+}
+
+export async function runPublishSpecPhase(input: {
+  ctx: ActionContext;
+  policy: FeatureRacerPolicy;
+  handoffPacket: string;
+  transport: GitHubTransport;
+  publicKeyPem: string;
+}): Promise<{
+  number: number;
+  url: string;
+  specId: string;
+  deduplicated: boolean;
+  dryRun: boolean;
+}> {
+  const parsed = decodeActionPacket<HandoffPacket>(input.handoffPacket);
+  const expectedBinding = computeActionBinding(input.ctx, input.policy);
+  if (parsed.binding !== expectedBinding) {
+    throw new Error("Stale or cross-run handoff packet binding.");
+  }
+
+  const handoffCheck = verifyHandoff({
+    handoff: parsed.handoff,
+    publicKeyPem: input.publicKeyPem,
+    expectedPolicyDigest: computePolicyDigest(input.policy),
+    trustedKeyIds: input.policy.approvals.trustedKeyIds,
+    trackedSources: input.policy.intake.trackedSources,
+  });
+  if (!handoffCheck.ok) {
+    throw new Error(`Publish-spec handoff verification failed: ${handoffCheck.errors.join("; ")}`);
+  }
+
+  const specId = parsed.handoff.spec.specId;
+  const specMarker = `\`${specId}\``;
+  const openIssues = await input.transport.listOpenIssues(input.ctx.repository);
+  const existing = openIssues.find((issue) => issue.body.includes(specMarker));
+  if (existing) {
+    return {
+      number: existing.number,
+      url: existing.url,
+      specId,
+      deduplicated: true,
+      dryRun: input.transport.mode === "dry_run",
+    };
+  }
+
+  const rendered = renderSpecIssueBody(parsed.handoff, {
+    maxBytes: input.policy.github.maxCommentBytes,
+    trackedSources: input.policy.intake.trackedSources,
+    peerBotMention: input.policy.github.issueHandoff?.peerBotMention,
+  });
+  const labels = input.policy.github.issueHandoff?.labels ?? ["enhancement", "spec:clean-room"];
+  const created = await input.transport.createIssue({
+    repository: input.ctx.repository,
+    title: rendered.title,
+    body: rendered.body,
+    labels,
+  });
+  return {
+    number: created.number,
+    url: created.url,
+    specId,
+    deduplicated: false,
+    dryRun: created.dryRun,
+  };
+}
+
+export function extractSpecFromIssueBody(issueBody: string): SignedHandoff | null {
+  const start = issueBody.indexOf(SPEC_ISSUE_MARKER_PREFIX);
+  if (start === -1) return null;
+  const payloadStart = start + SPEC_ISSUE_MARKER_PREFIX.length;
+  const end = issueBody.indexOf("-->", payloadStart);
+  if (end === -1) return null;
+  const encoded = issueBody.slice(payloadStart, end).trim();
+  if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || !("spec" in parsed)) {
+      return null;
+    }
+    return parsed as SignedHandoff;
+  } catch {
+    return null;
+  }
+}
+
+const QUESTION_STOPWORDS = new Set([
+  "what",
+  "when",
+  "where",
+  "which",
+  "does",
+  "should",
+  "would",
+  "could",
+  "that",
+  "this",
+  "with",
+  "from",
+  "have",
+  "into",
+  "about",
+  "there",
+  "their",
+  "spec",
+  "need",
+  "want",
+  "will",
+]);
+
+export function respondToCleanRoomQuestion(input: {
+  policy: FeatureRacerPolicy;
+  spec: CleanRoomSpec;
+  handoffId?: string;
+  question: string;
+  questionAuthor: string;
+  privateKeyPem?: string;
+}): { body: string; signedMessage?: CleanRoomMessage } {
+  const qSecrets = scanSecrets(input.question);
+  if (qSecrets.length > 0) {
+    throw new Error(`Clean-room Q&A blocked secret in question (${qSecrets[0]?.rule}).`);
+  }
+  const qTaint = scanCleanRoomTaint(input.question);
+  if (qTaint.length > 0) {
+    throw new Error(
+      `Clean-room Q&A blocked disallowed content in question (${qTaint.map((t) => t.rule).join(", ")}).`,
+    );
+  }
+  const qMentions = scanDownstreamMentions(input.question, input.policy.intake.trackedSources);
+  if (qMentions.length > 0) {
+    throw new Error(
+      `Clean-room Q&A blocked external reference in question (${qMentions.map((m) => m.rule).join(", ")}).`,
+    );
+  }
+
+  const keywords = input.question
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 4 && !QUESTION_STOPWORDS.has(w));
+
+  const candidates: string[] = [
+    ...input.spec.behavioralRequirements.map((r) => `Requirement: ${r}`),
+    ...input.spec.acceptanceCriteria.map((a) => `Acceptance: ${a}`),
+    ...input.spec.nonGoals.map((n) => `Non-goal: ${n}`),
+    ...input.spec.testContract.map((t) => `Verification: ${t}`),
+  ];
+
+  const matched =
+    keywords.length > 0
+      ? candidates.filter((line) => {
+          const lower = line.toLowerCase();
+          return keywords.some((kw) => lower.includes(kw));
+        })
+      : [];
+
+  const selected = (matched.length > 0 ? matched : candidates).slice(0, 6);
+  const answerLines = [
+    `Behavioral clarification for \`${input.spec.specId}\` (target module: \`${input.spec.targetModule}\`):`,
+    "",
+    input.spec.summary.trim(),
+    "",
+    ...selected.map((line) => `- ${line}`),
+  ];
+  const answerBody = sanitizeForDisplay(answerLines.join("\n")).slice(0, 1800).trim();
+
+  let signedMessage: CleanRoomMessage | undefined;
+  if (input.privateKeyPem && input.handoffId) {
+    signedMessage = sendCleanRoomMessage({
+      handoffId: input.handoffId,
+      direction: "zone_a_to_b_answer",
+      senderRole: "zone_a_analyst",
+      body: answerBody,
+      policy: input.policy,
+      privateKeyPem: input.privateKeyPem,
+    });
+  } else {
+    const aSecrets = scanSecrets(answerBody);
+    const aTaint = scanCleanRoomTaint(answerBody);
+    const aMentions = scanDownstreamMentions(answerBody, input.policy.intake.trackedSources);
+    if (aSecrets.length > 0 || aTaint.length > 0 || aMentions.length > 0) {
+      throw new Error(
+        `Clean-room Q&A blocked unsafe answer (${[...aSecrets, ...aTaint, ...aMentions].map((f) => f.rule).join(", ")}).`,
+      );
+    }
+  }
+
+  const header = `### Clean-Room Clarification (\`${input.spec.specId}\`)\n\nIn response to \`${input.questionAuthor}\`:`;
+  const footer = signedMessage ? `\n\n_Signed message ID: \`${signedMessage.messageId}\`_` : "";
+  const formatted = sanitizeForDisplay(`${header}\n\n${answerBody}${footer}`);
+
+  return signedMessage ? { body: formatted, signedMessage } : { body: formatted };
 }

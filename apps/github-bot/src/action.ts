@@ -10,17 +10,22 @@ import {
   buildSignalFromIssue,
   classifyIssueReport,
   DryRunGitHubTransport,
+  extractSpecFromIssueBody,
   fetchPublicReleaseSignals,
   loadOpaqueUpstreamState,
+  parseBotCommand,
   RestGitHubTransport,
+  respondToCleanRoomQuestion,
   reviewOpenPullRequests,
   runEngineerAndVerifyPhase,
   runIntakePhase,
   runPublishPhase,
+  runPublishSpecPhase,
   runSignPhase,
   saveOpaqueUpstreamState,
   withScopedAppToken,
 } from "@featureracer/github";
+import { verifyHandoff } from "@featureracer/handoff";
 import { DEFAULT_POLICY, loadPolicyFromFile, parsePolicy } from "@featureracer/policy";
 
 function requiredEnv(name: string): string {
@@ -299,6 +304,139 @@ async function runAction(): Promise<void> {
           : new DryRunGitHubTransport(policy);
       await runWithTransport(transport, token);
     }
+    return;
+  }
+
+  if (phase === "publish-spec") {
+    const token = optionalInput("github-token");
+    const publicKeyPem = decodePemOrBase64(requiredInput("public-key"));
+    const targetRepoPath = optionalInput("target-repo") || process.cwd();
+    const rawAppId = optionalInput("app-id");
+    const rawAppKey = optionalInput("app-private-key");
+
+    const runWithTransport = async (
+      transport: DryRunGitHubTransport | RestGitHubTransport,
+      gitToken?: string,
+    ) => {
+      const issued = await runPublishSpecPhase({
+        ctx,
+        policy,
+        handoffPacket: requiredInput("packet"),
+        transport,
+        publicKeyPem,
+      });
+      const nextStateRaw = optionalInput("next-upstream-state")?.trim();
+      if (nextStateRaw && transport.mode === "live" && gitToken) {
+        saveOpaqueUpstreamState({
+          repository: ctx.repository,
+          state: JSON.parse(nextStateRaw) as Record<string, string>,
+          githubToken: gitToken,
+          targetRepoPath,
+        });
+      }
+      appendFileSync(
+        outputPath,
+        `issue_number=${issued.number}\nissue_url=${issued.url}\nspec_id=${issued.specId}\ndeduplicated=${issued.deduplicated}\n`,
+      );
+    };
+
+    if (policy.features.productionRepoWrites && rawAppId && rawAppKey) {
+      const appId = Number.parseInt(rawAppId, 10);
+      await withScopedAppToken(
+        {
+          appId,
+          privateKeyPem: decodePemOrBase64(rawAppKey),
+          repository: ctx.repository,
+          permissions: { issues: "write", contents: token ? "read" : "write" },
+        },
+        async (appToken) => {
+          const transport = new RestGitHubTransport({ policy, token: appToken });
+          await runWithTransport(transport, token ?? appToken);
+        },
+      );
+    } else {
+      const transport =
+        policy.features.productionRepoWrites && token
+          ? new RestGitHubTransport({ policy, token })
+          : new DryRunGitHubTransport(policy);
+      await runWithTransport(transport, token);
+    }
+    return;
+  }
+
+  if (phase === "qa-respond") {
+    const issueNumRaw = requiredInput("issue-number");
+    const issueNumber = Number.parseInt(issueNumRaw, 10);
+    if (!Number.isInteger(issueNumber) || issueNumber < 1) {
+      throw new Error(`Invalid issue-number "${issueNumRaw}".`);
+    }
+    const commentBody = requiredInput("comment-body");
+    const commentAuthor = requiredInput("comment-author");
+    const commentAuthorType = optionalInput("comment-author-type") ?? "";
+    const specIssueBody = requiredInput("spec-issue-body");
+    const rawSigningKey = optionalInput("signing-key");
+    const rawPublicKey = optionalInput("public-key");
+    const token = optionalInput("github-token");
+
+    const parsed = parseBotCommand(
+      {
+        action: "created",
+        repository: { full_name: ctx.repository, default_branch: ctx.defaultBranch },
+        issue: { number: issueNumber },
+        comment: {
+          id: 0,
+          body: commentBody,
+          user: { login: commentAuthor, type: commentAuthorType },
+        },
+        sender: { login: commentAuthor, type: commentAuthorType },
+      },
+      policy.github.botMention,
+      { allowBotSenders: policy.github.issueHandoff?.trustedPeerBotLogins },
+    );
+
+    if (parsed?.action !== "question") {
+      appendFileSync(outputPath, "answered=false\ncomment_url=\n");
+      return;
+    }
+
+    const handoff = extractSpecFromIssueBody(specIssueBody);
+    if (!handoff || handoff.spec.specId !== parsed.targetId) {
+      appendFileSync(outputPath, "answered=false\ncomment_url=\n");
+      return;
+    }
+
+    if (rawPublicKey) {
+      const check = verifyHandoff({
+        handoff,
+        publicKeyPem: decodePemOrBase64(rawPublicKey),
+        trustedKeyIds: policy.approvals.trustedKeyIds,
+        trackedSources: policy.intake.trackedSources,
+        now: handoff.issuedAt,
+      });
+      if (!check.ok) {
+        throw new Error(`QA spec verification failed: ${check.errors.join("; ")}`);
+      }
+    }
+
+    const reply = respondToCleanRoomQuestion({
+      policy,
+      spec: handoff.spec,
+      handoffId: handoff.handoffId,
+      question: parsed.reason ?? "Please clarify behavioral expectations and acceptance criteria.",
+      questionAuthor: parsed.actor,
+      privateKeyPem: rawSigningKey ? decodePemOrBase64(rawSigningKey) : undefined,
+    });
+
+    const transport =
+      policy.features.productionRepoWrites && token
+        ? new RestGitHubTransport({ policy, token })
+        : new DryRunGitHubTransport(policy);
+    const posted = await transport.postComment({
+      repository: ctx.repository,
+      issueNumber,
+      body: reply.body,
+    });
+    appendFileSync(outputPath, `answered=true\ncomment_url=${posted.url}\n`);
     return;
   }
 

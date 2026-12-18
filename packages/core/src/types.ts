@@ -44,6 +44,13 @@ export type PrAutomationPolicy = {
   maxFixAttempts: number;
 };
 
+export type IssueHandoffPolicy = {
+  mode: "builtin" | "github_issue";
+  labels?: string[];
+  peerBotMention?: string;
+  trustedPeerBotLogins?: string[];
+};
+
 export type StackLanguage = "rust" | "go" | "zig" | "typescript" | "javascript" | "python";
 
 export type TargetFormFactor = "cli" | "tui" | "server" | "desktop" | "library" | "web" | "mobile";
@@ -102,6 +109,7 @@ export type FeatureRacerPolicy = {
     botMention: string;
     maxCommentBytes: number;
     prAutomation?: PrAutomationPolicy;
+    issueHandoff?: IssueHandoffPolicy;
   };
   targetProject?: TargetProjectPolicy;
 };

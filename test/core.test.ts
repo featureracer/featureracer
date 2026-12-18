@@ -113,4 +113,22 @@ test("scanDownstreamMentions catches tracked source labels, IDs, and copy phrase
       2,
   );
   assert.ok(scanDownstreamMentions("Note referencing ref-gateway-alpha.", sources).length >= 1);
+
+  const cloudSources = [
+    {
+      sourceId: "ref-cloud-desk",
+      label: "ExampleDesk Bot",
+      repoOrProductUrl: "https://grok.com/product/bot",
+      licenseClass: "proprietary_or_other" as const,
+      ingestionMode: "public_behavioral_only" as const,
+      enabled: true,
+    },
+  ];
+  assert.equal(
+    scanDownstreamMentions("Zero external product identifiers crossed the boundary.", cloudSources)
+      .length,
+    0,
+  );
+  assert.ok(scanDownstreamMentions("Mentions Grok workflow.", cloudSources).length >= 1);
+  assert.ok(scanDownstreamMentions("Uses ExampleDesk Bot.", cloudSources).length >= 1);
 });

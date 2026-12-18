@@ -17,6 +17,7 @@ import {
   DeliveryDeduplicator,
   DryRunGitHubTransport,
   detectRepoObjectFormat,
+  extractSpecFromIssueBody,
   fetchPublicReleaseSignals,
   GitHubOperationError,
   type GitHubTransport,
@@ -27,13 +28,17 @@ import {
   publishBranchFromPatch,
   RestGitHubTransport,
   renderDraftPrBody,
+  renderSpecIssueBody,
   resolveBarrelExportConflict,
+  respondToCleanRoomQuestion,
   reviewAndFixPullRequest,
   revokeAppToken,
   runEngineerAndVerifyPhase,
   runIntakePhase,
   runPublishPhase,
+  runPublishSpecPhase,
   runSignPhase,
+  SPEC_ISSUE_MARKER_PREFIX,
   saveOpaqueUpstreamState,
   verifyWebhookSignature,
 } from "@featureracer/github";
@@ -770,6 +775,12 @@ test("autonomous PR review resolves barrel conflicts, runs tests, falls back cle
       async postComment() {
         return { dryRun: false, id: 1, url: "https://example.com" };
       },
+      async createIssue() {
+        return { dryRun: false, number: 1, url: "https://example.com/issues/1" };
+      },
+      async listOpenIssues() {
+        return [];
+      },
       async createDraftPullRequest() {
         return { dryRun: false, number: 50, url: "https://example.com/pull/50" };
       },
@@ -1234,4 +1245,167 @@ test("scoped GitHub App auth, opaque upstream state, Rust barrel conflicts, and 
   } finally {
     rmSync(rustRepoStub, { recursive: true, force: true });
   }
+});
+
+test("publish-spec handoff, bot-only question command gating, and clean-room Q&A responder", async () => {
+  const keys = generateSigningKeyPair();
+  const policy = structuredClone(DEFAULT_POLICY);
+  policy.approvals.trustedKeyIds = [keys.keyId];
+  policy.github.allowedRepos = ["acme/demo"];
+  policy.github.issueHandoff = {
+    mode: "github_issue",
+    labels: ["enhancement", "spec:clean-room"],
+    peerBotMention: "@peerbot",
+    trustedPeerBotLogins: ["peerbot[bot]"],
+  };
+
+  const ctx = {
+    repository: "acme/demo",
+    runId: "run-spec-1",
+    actor: "maintainer",
+    defaultBranch: "main",
+  };
+  const signal: IntelligenceSignal = {
+    schemaVersion: "1.0.0",
+    intelId: "intel-retry-backoff",
+    sourceKind: "internal_prd",
+    sourceLabel: "roadmap",
+    collectedAt: "2026-12-18T10:00:00.000Z",
+    title: "Add bounded retry backoff helper",
+    problemStatement: "Callers need deterministic retry delays with jitter bounds.",
+    desiredCapabilities: [
+      "Compute exponential retry delays capped at a maximum duration",
+      "Support deterministic unit tests via injected seed value",
+    ],
+    targetModuleHint: "src/retry.js",
+  };
+
+  const intakePacket = runIntakePhase({ ctx, policy, signal });
+  const handoffPacket = runSignPhase({
+    ctx,
+    policy,
+    intakePacket,
+    privateKeyPem: keys.privateKeyPem,
+  });
+
+  const transport = new DryRunGitHubTransport(policy);
+  const first = await runPublishSpecPhase({
+    ctx,
+    policy,
+    handoffPacket,
+    transport,
+    publicKeyPem: keys.publicKeyPem,
+  });
+  assert.equal(first.deduplicated, false);
+  assert.equal(transport.issues.length, 1);
+
+  const created = transport.issues[0];
+  assert.ok(created);
+  assert.match(created.title, /^\[feature\] /);
+  assert.ok(created.title.length >= 10 && created.title.length <= 140);
+  assert.equal(/[<@>]/.test(created.title), false);
+  assert.ok(created.body.includes("### What are you trying to get done?"));
+  assert.ok(created.body.includes("### What would success look like?"));
+  assert.ok(created.body.includes(SPEC_ISSUE_MARKER_PREFIX));
+  assert.ok(created.body.includes("@peerbot"));
+  assert.deepEqual(created.labels, ["enhancement", "spec:clean-room"]);
+
+  // Visible portion stays compact for peer-bot intake.
+  const visible = created.body.slice(0, created.body.indexOf(SPEC_ISSUE_MARKER_PREFIX)).trim();
+  assert.ok(visible.length <= 3200);
+
+  // Deduplicates against open issue containing `specId`.
+  const second = await runPublishSpecPhase({
+    ctx,
+    policy,
+    handoffPacket,
+    transport,
+    publicKeyPem: keys.publicKeyPem,
+  });
+  assert.equal(second.deduplicated, true);
+  assert.equal(second.number, first.number);
+  assert.equal(transport.issues.length, 1);
+
+  // Extracts valid signed handoff back from issue body.
+  const extracted = extractSpecFromIssueBody(created.body);
+  assert.ok(extracted);
+  assert.equal(extracted.spec.specId, first.specId);
+
+  // Leak guard blocks competitor mention in renderSpecIssueBody.
+  const leaked = structuredClone(extracted);
+  leaked.spec.title = "Copied from Reference API Gateway Alpha";
+  assert.throws(
+    () =>
+      renderSpecIssueBody(leaked, {
+        trackedSources: policy.intake.trackedSources,
+      }),
+    /disallowed competitor\/copy mention/,
+  );
+
+  // Bot sender allowed ONLY for `question` and explicit allowlisted login.
+  const botQuestionEvent: IssueCommentEvent = {
+    action: "created",
+    repository: { full_name: "acme/demo", default_branch: "main" },
+    issue: { number: first.number },
+    comment: {
+      id: 1,
+      body: `@featureracer question ${first.specId} How should retry delays be capped?`,
+      user: { login: "peerbot[bot]", type: "Bot" },
+    },
+    sender: { login: "peerbot[bot]", type: "Bot" },
+  };
+  assert.equal(parseBotCommand(botQuestionEvent, "@featureracer"), null);
+  const parsedQ = parseBotCommand(botQuestionEvent, "@featureracer", {
+    allowBotSenders: ["peerbot[bot]"],
+  });
+  assert.equal(parsedQ?.action, "question");
+  assert.equal(parsedQ?.targetId, first.specId);
+
+  const botApproveEvent: IssueCommentEvent = {
+    ...botQuestionEvent,
+    comment: {
+      ...botQuestionEvent.comment,
+      body: `@featureracer approve ${first.specId}`,
+    },
+  };
+  assert.equal(
+    parseBotCommand(botApproveEvent, "@featureracer", { allowBotSenders: ["peerbot[bot]"] }),
+    null,
+  );
+  assert.equal(
+    parseBotCommand(
+      {
+        ...botQuestionEvent,
+        comment: { ...botQuestionEvent.comment, user: { login: "stranger[bot]", type: "Bot" } },
+        sender: { login: "stranger[bot]", type: "Bot" },
+      },
+      "@featureracer",
+      { allowBotSenders: ["peerbot[bot]"] },
+    ),
+    null,
+  );
+
+  // Clean-room Q&A answers behaviorally and blocks tainted questions.
+  const answer = respondToCleanRoomQuestion({
+    policy,
+    spec: extracted.spec,
+    handoffId: extracted.handoffId,
+    question: "How should retry delays be capped?",
+    questionAuthor: "peerbot[bot]",
+    privateKeyPem: keys.privateKeyPem,
+  });
+  assert.ok(answer.signedMessage);
+  assert.ok(answer.body.includes("capped at a maximum duration"));
+  assert.equal(answer.body.includes("Reference API Gateway Alpha"), false);
+
+  assert.throws(
+    () =>
+      respondToCleanRoomQuestion({
+        policy,
+        spec: extracted.spec,
+        question: "Compare with Reference API Gateway Alpha",
+        questionAuthor: "peerbot[bot]",
+      }),
+    /external reference/,
+  );
 });

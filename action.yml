@@ -5,7 +5,7 @@ branding:
   color: green
 inputs:
   phase:
-    description: Exactly one of intake, sign, engineer, publish, review, issue-intake, or app-check
+    description: Exactly one of intake, sign, engineer, publish, publish-spec, qa-respond, review, issue-intake, or app-check
     required: true
   policy-path:
     description: Optional path to Feature Racer policy JSON
@@ -89,7 +89,19 @@ inputs:
     description: Public GitHub issue body (issue-intake phase)
     required: false
   issue-number:
-    description: Public GitHub issue number (issue-intake phase)
+    description: Public GitHub issue number (issue-intake and qa-respond phases)
+    required: false
+  spec-issue-body:
+    description: Signed clean-room specification issue body (qa-respond phase)
+    required: false
+  comment-body:
+    description: Comment body containing a clean-room question (qa-respond phase)
+    required: false
+  comment-author:
+    description: Comment author login (qa-respond phase)
+    required: false
+  comment-author-type:
+    description: Comment author GitHub account type, e.g. User or Bot (qa-respond phase)
     required: false
 outputs:
   has_signal:
@@ -110,6 +122,18 @@ outputs:
     description: Whether the issue requires clarification ("true" or "false")
   signal_json:
     description: Clean-room IntelligenceSignal JSON emitted by issue-intake when actionable
+  issue_number:
+    description: Created or deduplicated clean-room specification issue number (publish-spec phase)
+  issue_url:
+    description: Created or deduplicated clean-room specification issue URL (publish-spec phase)
+  spec_id:
+    description: Clean-room specification ID published (publish-spec phase)
+  deduplicated:
+    description: Whether publish-spec reused an existing open specification issue ("true" or "false")
+  answered:
+    description: Whether qa-respond posted a behavioral clarification ("true" or "false")
+  comment_url:
+    description: Posted clarification comment URL (qa-respond phase)
 runs:
   using: node24
   main: dist/action/index.js
