@@ -1,15 +1,21 @@
 import { appendFileSync, readFileSync } from "node:fs";
-import type { IntelligenceSignal, ProviderName } from "@featureracer/core";
+import {
+  type IntelligenceSignal,
+  type ProviderName,
+  sanitizeForDisplay,
+  scanSecrets,
+} from "@featureracer/core";
 import {
   type ActionContext,
   DryRunGitHubTransport,
+  fetchPublicReleaseSignals,
   RestGitHubTransport,
   runEngineerAndVerifyPhase,
   runIntakePhase,
   runPublishPhase,
   runSignPhase,
 } from "@featureracer/github";
-import { DEFAULT_POLICY, loadPolicyFromFile } from "@featureracer/policy";
+import { DEFAULT_POLICY, loadPolicyFromFile, parsePolicy } from "@featureracer/policy";
 
 function requiredEnv(name: string): string {
   const value = process.env[name];
@@ -36,6 +42,60 @@ function requiredInput(name: string): string {
   return value;
 }
 
+function buildSignalFromDispatch(ctx: ActionContext): IntelligenceSignal {
+  const title = requiredInput("capability-title").trim();
+  const targetModule = requiredInput("target-module").trim();
+  const problemRaw = (optionalInput("capability-problem") || "").trim();
+  const problemStatement =
+    problemRaw.length >= 10
+      ? problemRaw
+      : `Implement ${title} cleanly inside ${targetModule} with deterministic unit tests.`;
+  const itemsRaw = (optionalInput("capability-items") || "").trim();
+  const parsedItems = itemsRaw
+    .split(/\||\r?\n/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 3);
+  const desiredCapabilities =
+    parsedItems.length > 0
+      ? parsedItems
+      : [`Implement ${title} with validation and full node:test coverage`];
+
+  const safeRunId =
+    ctx.runId
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "")
+      .slice(0, 16) || "dispatch";
+  const slug =
+    title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32) || "capability";
+  const intelId = `intel-${slug}-${safeRunId}`.slice(0, 63).replace(/-+$/g, "");
+
+  return {
+    schemaVersion: "1.0.0",
+    intelId,
+    sourceKind: "internal_prd",
+    sourceLabel: "workflow-dispatch",
+    collectedAt: new Date().toISOString(),
+    title: title.slice(0, 140),
+    problemStatement: problemStatement.slice(0, 2000),
+    desiredCapabilities: desiredCapabilities.slice(0, 20),
+    targetModuleHint: targetModule,
+  };
+}
+
+function toSignalArray(raw: unknown): IntelligenceSignal[] {
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) {
+      throw new Error("Signal array input must contain at least one signal.");
+    }
+    return raw as IntelligenceSignal[];
+  }
+  return [raw as IntelligenceSignal];
+}
+
 async function runAction(): Promise<void> {
   const phase = requiredInput("phase");
   if (requiredEnv("GITHUB_RUN_ATTEMPT") !== "1") {
@@ -52,18 +112,51 @@ async function runAction(): Promise<void> {
     defaultBranch: event.repository?.default_branch ?? "main",
   };
 
+  const policyJsonInput = optionalInput("policy-json");
   const policyPath = optionalInput("policy-path");
-  const policy = policyPath
-    ? loadPolicyFromFile(policyPath).policy
-    : structuredClone(DEFAULT_POLICY);
+  const policy = policyJsonInput
+    ? parsePolicy(JSON.parse(policyJsonInput)).policy
+    : policyPath
+      ? loadPolicyFromFile(policyPath).policy
+      : structuredClone(DEFAULT_POLICY);
   const outputPath = requiredEnv("GITHUB_OUTPUT");
 
   if (phase === "intake") {
-    const signal = JSON.parse(
-      readFileSync(requiredInput("signal-path"), "utf8"),
-    ) as IntelligenceSignal;
-    const packet = runIntakePhase({ ctx, policy, signal });
-    appendFileSync(outputPath, `packet=${packet}\n`);
+    let signals: IntelligenceSignal[];
+    const monitorFlag = optionalInput("monitor");
+    const signalJson = optionalInput("signal-json");
+    const signalPath = optionalInput("signal-path");
+    const capabilityTitle = optionalInput("capability-title");
+
+    if (monitorFlag === "true") {
+      const seenTagsRaw = optionalInput("seen-tags");
+      const seenTags = seenTagsRaw
+        ? (JSON.parse(seenTagsRaw) as Record<string, string>)
+        : undefined;
+      const monitored = await fetchPublicReleaseSignals({
+        policy,
+        seenTags,
+        githubToken: optionalInput("github-token"),
+      });
+      if (monitored.signals.length === 0) {
+        appendFileSync(outputPath, "has_signal=false\npacket=\n");
+        return;
+      }
+      signals = monitored.signals;
+    } else if (signalJson) {
+      signals = toSignalArray(JSON.parse(signalJson));
+    } else if (signalPath) {
+      signals = toSignalArray(JSON.parse(readFileSync(signalPath, "utf8")));
+    } else if (capabilityTitle) {
+      signals = [buildSignalFromDispatch(ctx)];
+    } else {
+      throw new Error(
+        'Intake requires one of: monitor="true", signal-json, signal-path, or capability-title + target-module.',
+      );
+    }
+
+    const packet = runIntakePhase({ ctx, policy, signals });
+    appendFileSync(outputPath, `has_signal=true\npacket=${packet}\n`);
     return;
   }
 
@@ -109,6 +202,8 @@ async function runAction(): Promise<void> {
       verificationPacket: requiredInput("packet"),
       transport,
       publicKeyPem: optionalInput("public-key"),
+      targetRepoPath: optionalInput("target-repo") || process.cwd(),
+      githubToken: token,
     });
     appendFileSync(outputPath, `pr_url=${pr.url}\n`);
     return;
@@ -119,9 +214,12 @@ async function runAction(): Promise<void> {
 
 try {
   await runAction();
-} catch {
-  console.error(
-    "::error::Feature Racer action phase failed. Check policy gates, clean-room checks, handoff signature, or run attempt.",
-  );
+} catch (err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  const safeMsg =
+    scanSecrets(msg).length === 0
+      ? sanitizeForDisplay(msg).replace(/\s+/g, " ").trim().slice(0, 240)
+      : "redacted due to sensitive token pattern";
+  console.error(`::error::Feature Racer action phase failed: ${safeMsg}`);
   process.exitCode = 1;
 }

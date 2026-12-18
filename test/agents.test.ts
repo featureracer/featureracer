@@ -269,6 +269,7 @@ test("SyntheticCodingAgent implements src/tool-approval.js with passing node:tes
     execFileSync(process.execPath, ["--test", join(workDir, "test", "tool-approval.test.js")], {
       cwd: workDir,
       encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR },
     });
   } finally {
     rmSync(workDir, { recursive: true, force: true });
@@ -363,6 +364,7 @@ test("SyntheticCodingAgent implements runtime templates cleanly", async () => {
     execFileSync(process.execPath, ["--test", ...cases.map((c) => join(workDir, c.testPath))], {
       cwd: workDir,
       encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR },
     });
   } finally {
     rmSync(workDir, { recursive: true, force: true });

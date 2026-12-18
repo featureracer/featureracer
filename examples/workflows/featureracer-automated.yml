@@ -2,6 +2,28 @@ name: Feature Racer Automated Clean-Room Pipeline
 
 on:
   workflow_dispatch:
+    inputs:
+      capability-title:
+        description: Clean-room behavioral capability title
+        required: false
+      capability-problem:
+        description: Behavioral problem statement
+        required: false
+      capability-items:
+        description: Pipe-separated behavioral requirements
+        required: false
+      target-module:
+        description: Target runtime module path
+        required: false
+      signal-json:
+        description: Optional IntelligenceSignal JSON (or array) for intake
+        required: false
+      provider:
+        description: Coding agent provider (synthetic, openai-compatible, or anthropic)
+        default: synthetic
+      monitor:
+        description: Poll public release notes when features.liveCompetitorMonitoring is enabled
+        default: "false"
   schedule:
     - cron: "0 6 * * 1"
 
@@ -16,6 +38,7 @@ jobs:
     permissions:
       contents: read
     outputs:
+      has_signal: ${{ steps.intake.outputs.has_signal }}
       packet: ${{ steps.intake.outputs.packet }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -25,11 +48,18 @@ jobs:
         uses: ./
         with:
           phase: intake
-          policy-path: config/featureracer.default.json
-          signal-path: fixtures/intelligence/approved-rate-limit-header.json
+          policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}
+          signal-json: ${{ inputs.signal-json }}
+          capability-title: ${{ inputs.capability-title }}
+          capability-problem: ${{ inputs.capability-problem }}
+          capability-items: ${{ inputs.capability-items }}
+          target-module: ${{ inputs.target-module }}
+          monitor: ${{ github.event_name == 'schedule' && 'true' || inputs.monitor }}
+          github-token: ${{ github.token }}
 
   sign:
     needs: intake
+    if: needs.intake.outputs.has_signal == 'true'
     runs-on: ubuntu-latest
     environment: featureracer-signer
     timeout-minutes: 3
@@ -45,7 +75,7 @@ jobs:
         uses: ./
         with:
           phase: sign
-          policy-path: config/featureracer.default.json
+          policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}
           packet: ${{ needs.intake.outputs.packet }}
           signing-key: ${{ secrets.FEATURERACER_SIGNING_PRIVATE_KEY }}
 
@@ -60,13 +90,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - id: engineer
         uses: ./
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         with:
           phase: engineer
-          policy-path: config/featureracer.default.json
-          provider: synthetic
+          policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}
+          provider: ${{ inputs.provider || 'synthetic' }}
           packet: ${{ needs.sign.outputs.packet }}
           public-key: ${{ vars.FEATURERACER_SIGNING_PUBLIC_KEY }}
 
@@ -84,11 +118,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: ./
         with:
           phase: publish
-          policy-path: config/featureracer.default.json
+          policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}
           packet: ${{ needs.engineer.outputs.packet }}
           public-key: ${{ vars.FEATURERACER_SIGNING_PUBLIC_KEY }}
           github-token: ${{ github.token }}

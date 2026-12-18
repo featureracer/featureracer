@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import type { FeatureRacerPolicy, IntelligenceSignal } from "@featureracer/core";
 import {
   computeWebhookSignature,
   DeliveryDeduplicator,
   DryRunGitHubTransport,
+  fetchPublicReleaseSignals,
   type IssueCommentEvent,
   parseBotCommand,
+  publishBranchFromPatch,
   RestGitHubTransport,
   renderDraftPrBody,
   runEngineerAndVerifyPhase,
@@ -450,4 +455,171 @@ test("HTTP bot server supports automated mode by default and optional approval/r
       server.close((err) => (err ? reject(err) : resolve())),
     );
   }
+});
+
+test("hands-off action helpers enforce patchDigest, bind automationPrincipal, publish branch, and monitor public releases", async () => {
+  const keys = generateSigningKeyPair();
+  const policy = structuredClone(DEFAULT_POLICY);
+  policy.approvals.trustedKeyIds = [keys.keyId];
+  policy.features.productionRepoWrites = true;
+  policy.github.allowedRepos = ["littlehelperbot/littlehelperbot"];
+
+  // 1. Automated runSignPhase binds automationPrincipal even when triggered by a human workflow actor
+  const dispatchCtx = {
+    repository: "littlehelperbot/littlehelperbot",
+    runId: "88888",
+    actor: "hongkongkiwi",
+    defaultBranch: "main",
+  };
+  const intakePacket = runIntakePhase({ ctx: dispatchCtx, policy, signal: approvedSignal });
+  const signPacket = runSignPhase({
+    ctx: dispatchCtx,
+    policy,
+    intakePacket,
+    privateKeyPem: keys.privateKeyPem,
+  });
+  const decodedSign = JSON.parse(Buffer.from(signPacket, "base64").toString("utf8")) as {
+    handoff: { approval: { actor: string; actorType: string; reason?: string } };
+  };
+  assert.equal(decodedSign.handoff.approval.actor, policy.approvals.automationPrincipal);
+  assert.equal(decodedSign.handoff.approval.actorType, "Automation");
+  assert.match(decodedSign.handoff.approval.reason ?? "", /triggeredBy=hongkongkiwi/);
+
+  // 2. Tampered patchText inside VerificationPacket fails patchDigest re-check at publish
+  const targetRepo = new URL("../fixtures/target-repo", import.meta.url).pathname;
+  const verifiedPacket = await runEngineerAndVerifyPhase({
+    ctx: dispatchCtx,
+    policy,
+    handoffPacket: signPacket,
+    publicKeyPem: keys.publicKeyPem,
+    targetRepoPath: targetRepo,
+  });
+  const decodedVerified = JSON.parse(Buffer.from(verifiedPacket, "base64").toString("utf8")) as {
+    pipelineRunId: string;
+    patchText: string;
+    receipt: { patchDigest: string };
+  };
+  const tamperedPatchPacket = Buffer.from(
+    JSON.stringify({
+      ...decodedVerified,
+      patchText: `${decodedVerified.patchText}\n// tampered\n`,
+    }),
+    "utf8",
+  ).toString("base64");
+  const dryTransport = new DryRunGitHubTransport(policy);
+  await assert.rejects(
+    () =>
+      runPublishPhase({
+        ctx: dispatchCtx,
+        policy,
+        verificationPacket: tamperedPatchPacket,
+        transport: dryTransport,
+        publicKeyPem: keys.publicKeyPem,
+      }),
+    /Publish patchDigest mismatch/,
+  );
+
+  // 3. publishBranchFromPatch pushes verified diff commit cleanly to a bare git remote
+  const workRoot = mkdtempSync(join(tmpdir(), "featureracer-git-publish-"));
+  const bareRemote = join(workRoot, "remote.git");
+  const localRepo = join(workRoot, "local");
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Baseline Author",
+    GIT_AUTHOR_EMAIL: "baseline@example.com",
+    GIT_COMMITTER_NAME: "Baseline Author",
+    GIT_COMMITTER_EMAIL: "baseline@example.com",
+  };
+  try {
+    mkdirSync(bareRemote, { recursive: true });
+    execFileSync("git", ["init", "--bare", bareRemote], { encoding: "utf8", env: gitEnv });
+    execFileSync("git", ["clone", bareRemote, localRepo], { encoding: "utf8", env: gitEnv });
+    execFileSync("git", ["checkout", "-b", "main"], { cwd: localRepo, env: gitEnv });
+    cpSync(targetRepo, localRepo, { recursive: true });
+    execFileSync("git", ["add", "-A"], { cwd: localRepo, env: gitEnv });
+    execFileSync("git", ["commit", "-m", "chore: baseline"], { cwd: localRepo, env: gitEnv });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: localRepo, env: gitEnv });
+
+    const headBranch = `featureracer/${decodedVerified.pipelineRunId}`;
+    assert.throws(
+      () =>
+        publishBranchFromPatch({
+          targetRepoPath: localRepo,
+          repository: "littlehelperbot/littlehelperbot",
+          baseBranch: "main",
+          headBranch,
+          commitMessage: "feat: rate limit response headers",
+          patchText: decodedVerified.patchText,
+          expectedPatchDigest: "0".repeat(64),
+          policy,
+          remoteUrl: bareRemote,
+        }),
+      /expected receipt patchDigest/,
+    );
+
+    const pushed = publishBranchFromPatch({
+      targetRepoPath: localRepo,
+      repository: "littlehelperbot/littlehelperbot",
+      baseBranch: "main",
+      headBranch,
+      commitMessage: "feat: rate limit response headers",
+      patchText: decodedVerified.patchText,
+      expectedPatchDigest: decodedVerified.receipt.patchDigest,
+      policy,
+      remoteUrl: bareRemote,
+    });
+    assert.ok(pushed.commitSha.length >= 40);
+    assert.ok(pushed.changedFiles.includes("src/rate-limit.js"));
+    const remoteBranches = execFileSync("git", ["branch", "--list"], {
+      cwd: bareRemote,
+      encoding: "utf8",
+    });
+    assert.match(remoteBranches, new RegExp(headBranch.replace("/", "\\/")));
+  } finally {
+    rmSync(workRoot, { recursive: true, force: true });
+  }
+
+  // 4. fetchPublicReleaseSignals is blocked when liveCompetitorMonitoring=false and strips identity when true
+  await assert.rejects(
+    () => fetchPublicReleaseSignals({ policy }),
+    /liveCompetitorMonitoring is false/,
+  );
+
+  const monitorPolicy = structuredClone(policy);
+  monitorPolicy.features.liveCompetitorMonitoring = true;
+  monitorPolicy.intake.trackedSources = [
+    {
+      sourceId: "ref-sample-bot",
+      label: "SampleBot Framework",
+      repoOrProductUrl: "https://github.com/example-org/samplebot",
+      licenseClass: "permissive_oss",
+      spdxLicense: "Apache-2.0",
+      ingestionMode: "public_behavioral_only",
+      enabled: true,
+    },
+  ];
+  const monitored = await fetchPublicReleaseSignals({
+    policy: monitorPolicy,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: "v1.4.0",
+          name: "SampleBot Event Routine Engine",
+          published_at: "2026-12-18T12:00:00.000Z",
+          body: [
+            "### Added",
+            "- Allow SampleBot workers to subscribe to domain events with depth protection (#42) by @alice",
+            "```js",
+            "export function leakedCode() {}",
+            "```",
+            "- Enforce per-account quota limits via [docs](https://example.com/docs/quotas)",
+          ].join("\n"),
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+  });
+  assert.equal(monitored.signals.length, 1);
+  assert.equal(monitored.discoveredTags["ref-sample-bot"], "v1.4.0");
+  const sigText = JSON.stringify(monitored.signals[0]);
+  assert.equal(/samplebot|leakedCode|https?:\/\/|#42|@alice/i.test(sigText), false);
 });

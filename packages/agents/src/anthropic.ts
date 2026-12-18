@@ -4,7 +4,11 @@ import {
   type CodingAgentAdapter,
   loadAgentPrompt,
 } from "./contract.ts";
-import { applyWorkspaceEdits, type FileEditProposal } from "./openai-compatible.ts";
+import {
+  applyWorkspaceEdits,
+  collectWorkspaceContext,
+  type FileEditProposal,
+} from "./openai-compatible.ts";
 
 export class AnthropicAdapter implements CodingAgentAdapter {
   readonly provider = "anthropic" as const;
@@ -23,8 +27,11 @@ export class AnthropicAdapter implements CodingAgentAdapter {
     fetchImpl?: typeof fetch;
     estimatedCostUsd?: number;
   }) {
-    this.model = options?.model ?? "claude-sonnet-4-5";
-    this.baseUrl = (options?.baseUrl ?? "https://api.anthropic.com/v1").replace(/\/+$/, "");
+    this.model = options?.model ?? (process.env.ANTHROPIC_MODEL || "claude-sonnet-4-5");
+    this.baseUrl = (
+      options?.baseUrl ??
+      (process.env.ANTHROPIC_BASE_URL || "https://api.anthropic.com/v1")
+    ).replace(/\/+$/, "");
     this.apiKeyEnvVar = options?.apiKeyEnvVar ?? "ANTHROPIC_API_KEY";
     this.fetchImpl = options?.fetchImpl ?? fetch;
     this.fixedCostEstimateUsd = options?.estimatedCostUsd ?? 0.08;
@@ -45,6 +52,7 @@ export class AnthropicAdapter implements CodingAgentAdapter {
 
     const start = Date.now();
     const prompt = loadAgentPrompt("feature-engineer.md");
+    const workspace = collectWorkspaceContext(request.workspacePath);
     const response = await this.fetchImpl(`${this.baseUrl}/messages`, {
       method: "POST",
       headers: {
@@ -56,7 +64,12 @@ export class AnthropicAdapter implements CodingAgentAdapter {
         model: this.model,
         max_tokens: 4096,
         system: prompt.text,
-        messages: [{ role: "user", content: JSON.stringify({ spec: request.handoff.spec }) }],
+        messages: [
+          {
+            role: "user",
+            content: JSON.stringify({ spec: request.handoff.spec, workspace }),
+          },
+        ],
       }),
       signal: AbortSignal.timeout(request.timeoutMs),
     });

@@ -148,6 +148,7 @@ try {
       "fixtures/intelligence/approved-rate-limit-header.json",
     ),
   });
+  assert.equal(intakeOut.has_signal, "true");
   assert.ok(intakeOut.packet && intakeOut.packet.length > 20);
 
   const signOut = runActionPhase(process.cwd(), {
@@ -177,6 +178,54 @@ try {
     "INPUT_PUBLIC-KEY": publicKeyPem,
   });
   assert.equal(publishOut.pr_url, "https://github.com/featureracer/action-smoke/pull/100");
+
+  // Exercise inline policy-json + capability-title dispatch + shallow git checkout
+  const shallowTargetRepo = join(tempDir, "shallow-target-repo");
+  execFileSync("git", ["clone", "--depth=1", `file://${targetRepo}`, shallowTargetRepo], {
+    env: gitEnv,
+  });
+  const dispatchEnv = {
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_EVENT_PATH: eventPath,
+    GITHUB_REPOSITORY: "featureracer/action-smoke",
+    GITHUB_RUN_ID: "run-dist-action-2",
+    GITHUB_ACTOR: "human-dispatcher",
+    "INPUT_POLICY-JSON": readFileSync(initJson.configPath, "utf8"),
+  };
+  const intakeDispatch = runActionPhase(process.cwd(), {
+    ...dispatchEnv,
+    INPUT_PHASE: "intake",
+    "INPUT_CAPABILITY-TITLE": "Event routine dispatch bus",
+    "INPUT_CAPABILITY-ITEMS": "Subscribe routines|Enforce maxDepth guard",
+    "INPUT_TARGET-MODULE": "src/event-routine-bus.js",
+  });
+  assert.equal(intakeDispatch.has_signal, "true");
+  assert.ok(intakeDispatch.packet && intakeDispatch.packet.length > 20);
+
+  const signDispatch = runActionPhase(process.cwd(), {
+    ...dispatchEnv,
+    INPUT_PHASE: "sign",
+    INPUT_PACKET: intakeDispatch.packet,
+    "INPUT_SIGNING-KEY": readFileSync(initJson.privateKeyPath, "utf8"),
+  });
+  assert.ok(signDispatch.packet && signDispatch.packet.length > 20);
+  const engineerDispatch = runActionPhase(process.cwd(), {
+    ...dispatchEnv,
+    INPUT_PHASE: "engineer",
+    INPUT_PACKET: signDispatch.packet,
+    "INPUT_PUBLIC-KEY": publicKeyPem,
+    INPUT_PROVIDER: "synthetic",
+    "INPUT_TARGET-REPO": shallowTargetRepo,
+  });
+  assert.ok(engineerDispatch.packet && engineerDispatch.packet.length > 20);
+  const publishDispatch = runActionPhase(process.cwd(), {
+    ...dispatchEnv,
+    INPUT_PHASE: "publish",
+    INPUT_PACKET: engineerDispatch.packet,
+    "INPUT_PUBLIC-KEY": publicKeyPem,
+    "INPUT_TARGET-REPO": shallowTargetRepo,
+  });
+  assert.equal(publishDispatch.pr_url, "https://github.com/featureracer/action-smoke/pull/100");
 
   // Re-run attempt guard must fail closed
   const rerunRes = spawnSync(process.execPath, [join(process.cwd(), "dist/action/index.js")], {

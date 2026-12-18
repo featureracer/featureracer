@@ -61,17 +61,25 @@ export class IsolatedSandbox {
     const branchName = `featureracer/${runId}`;
 
     try {
-      if (existsSync(join(targetRepoPath, ".git"))) {
+      if (
+        existsSync(join(targetRepoPath, ".git")) &&
+        !existsSync(join(targetRepoPath, ".git", "shallow"))
+      ) {
         safeGit(rootDir, ["clone", "--local", "--no-hardlinks", targetRepoPath, workspacePath]);
         safeGit(workspacePath, ["config", "user.name", "Feature Racer Sandbox"]);
         safeGit(workspacePath, ["config", "user.email", "sandbox@featureracer.local"]);
       } else {
         cpSync(targetRepoPath, workspacePath, { recursive: true });
-        safeGit(workspacePath, ["init", "-b", "main"]);
+        const hasGitDir = existsSync(join(workspacePath, ".git"));
+        if (!hasGitDir) {
+          safeGit(workspacePath, ["init", "-b", "main"]);
+        }
         safeGit(workspacePath, ["config", "user.name", "Feature Racer Sandbox"]);
         safeGit(workspacePath, ["config", "user.email", "sandbox@featureracer.local"]);
-        safeGit(workspacePath, ["add", "."]);
-        safeGit(workspacePath, ["commit", "-m", "chore: baseline snapshot"]);
+        if (!hasGitDir) {
+          safeGit(workspacePath, ["add", "."]);
+          safeGit(workspacePath, ["commit", "-m", "chore: baseline snapshot"]);
+        }
       }
 
       safeGit(workspacePath, ["checkout", "-b", branchName]);

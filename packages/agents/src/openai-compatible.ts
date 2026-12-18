@@ -1,5 +1,5 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { type AgentResult, isProtectedPath, sanitizeForDisplay } from "@featureracer/core";
 import {
   type AgentExecutionRequest,
@@ -11,6 +11,63 @@ export type FileEditProposal = {
   summary: string;
   files: Array<{ path: string; content: string }>;
 };
+
+export type WorkspaceContextSummary = {
+  files: string[];
+  excerpts: Record<string, string>;
+};
+
+const SKIP_DIRS = new Set([".git", "node_modules", "dist", "coverage"]);
+const EXCERPT_PATHS = ["package.json", "src/index.js", "src/index.ts"];
+
+/**
+ * Collects a bounded, secret-free summary of target workspace files for coding agents.
+ */
+export function collectWorkspaceContext(workspacePath: string): WorkspaceContextSummary {
+  const absRoot = resolve(workspacePath);
+  const files: string[] = [];
+
+  function walk(relDir: string): void {
+    if (files.length >= 100) return;
+    const absDir = relDir ? join(absRoot, relDir) : absRoot;
+    let entries: Array<{ name: string; isDirectory: () => boolean; isFile: () => boolean }>;
+    try {
+      entries = readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      );
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (files.length >= 100) break;
+      const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name) || isProtectedPath(relPath)) continue;
+        walk(relPath);
+      } else if (entry.isFile()) {
+        if (isProtectedPath(relPath)) continue;
+        files.push(relPath);
+      }
+    }
+  }
+
+  walk("");
+
+  const excerpts: Record<string, string> = {};
+  for (const relPath of EXCERPT_PATHS) {
+    if (isProtectedPath(relPath)) continue;
+    const absPath = join(absRoot, relPath);
+    if (existsSync(absPath)) {
+      try {
+        excerpts[relPath] = sanitizeForDisplay(readFileSync(absPath, "utf8")).slice(0, 4096);
+      } catch {
+        // Ignore unreadable optional excerpt files.
+      }
+    }
+  }
+
+  return { files, excerpts };
+}
 
 export function applyWorkspaceEdits(
   workspacePath: string,
@@ -50,8 +107,11 @@ export class OpenAICompatibleAdapter implements CodingAgentAdapter {
     fetchImpl?: typeof fetch;
     estimatedCostUsd?: number;
   }) {
-    this.model = options?.model ?? "gpt-4.1-mini";
-    this.baseUrl = (options?.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+    this.model = options?.model ?? (process.env.OPENAI_MODEL || "gpt-4.1-mini");
+    this.baseUrl = (
+      options?.baseUrl ??
+      (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1")
+    ).replace(/\/+$/, "");
     this.apiKeyEnvVar = options?.apiKeyEnvVar ?? "OPENAI_API_KEY";
     this.fetchImpl = options?.fetchImpl ?? fetch;
     this.fixedCostEstimateUsd = options?.estimatedCostUsd ?? 0.05;
@@ -72,6 +132,7 @@ export class OpenAICompatibleAdapter implements CodingAgentAdapter {
 
     const start = Date.now();
     const prompt = loadAgentPrompt("feature-engineer.md");
+    const workspace = collectWorkspaceContext(request.workspacePath);
     const response = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
@@ -84,7 +145,7 @@ export class OpenAICompatibleAdapter implements CodingAgentAdapter {
         response_format: { type: "json_object" },
         messages: [
           { role: "system", content: prompt.text },
-          { role: "user", content: JSON.stringify({ spec: request.handoff.spec }) },
+          { role: "user", content: JSON.stringify({ spec: request.handoff.spec, workspace }) },
         ],
       }),
       signal: AbortSignal.timeout(request.timeoutMs),

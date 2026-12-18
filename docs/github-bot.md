@@ -33,9 +33,17 @@ With `features.productionRepoWrites: false` (default), the server always uses `D
 - **Automated default workflow:** [examples/workflows/featureracer-automated.yml](../examples/workflows/featureracer-automated.yml) triggers on `schedule` or `workflow_dispatch`, signs using `automationPrincipal`, and keeps top-level `permissions: {}`.
 - **Approval-gated workflow:** [examples/workflows/featureracer.yml](../examples/workflows/featureracer.yml) triggers on maintainer `@featureracer approve` comments.
 
-Each phase job exchanges a digest-bound base64 packet (`<= 96000` bytes) bound to `(repository, runId, actor, policyDigest)`:
+Each phase job exchanges a digest-bound base64 packet (`<= 196000` bytes) bound to `(repository, runId, actor, policyDigest)`:
 
-1. `intake`: Reads intelligence signal and emits a behavioral `CleanRoomSpec` packet.
-2. `sign`: Runs inside protected environment `featureracer-signer` with `FEATURERACER_SIGNING_PRIVATE_KEY` to issue `SignedHandoff`.
-3. `engineer`: Runs with `contents: read` only (zero write permissions, zero signing private keys); verifies `SignedHandoff` with `FEATURERACER_SIGNING_PUBLIC_KEY` and executes coding + test checks in `IsolatedSandbox`.
-4. `publish`: Re-verifies `SignedHandoff` and `VerificationReceipt`, verifies zero competitor mentions in rendered Markdown, and posts a Draft PR (dry-run unless `features.productionRepoWrites` is explicitly enabled).
+1. `intake`: Reads intelligence from `monitor`, `signal-json`, `signal-path`, or `capability-title` + `target-module`, emits `has_signal`, and outputs a behavioral `CleanRoomSpec` packet.
+2. `sign`: Runs inside protected environment `featureracer-signer` with `FEATURERACER_SIGNING_PRIVATE_KEY` to issue `SignedHandoff` (binding `automationPrincipal` cleanly in `automated` mode regardless of who dispatched the workflow).
+3. `engineer`: Runs with `contents: read` only (zero write permissions, zero signing private keys); verifies `SignedHandoff` with `FEATURERACER_SIGNING_PUBLIC_KEY` and executes coding + test checks in `IsolatedSandbox` (supports shallow checkouts automatically).
+4. `publish`: Re-verifies `SignedHandoff`, `patchDigest`, and `VerificationReceipt`, verifies zero competitor mentions in rendered Markdown, pushes branch `featureracer/<runId>` using `github-token` when live, and opens a Draft PR.
+
+## Hands-Off Secret-Backed Control Plane
+
+To keep tracked source lists and legal metadata completely outside target product repositories:
+
+1. Store the full policy JSON in repository secret `FEATURERACER_CONTROL_POLICY_JSON` and pass `policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}` in each phase job.
+2. Store `FEATURERACER_SIGNING_PUBLIC_KEY` as a repository variable and `FEATURERACER_SIGNING_PRIVATE_KEY` in protected environment `featureracer-signer`.
+3. Optionally configure `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` (and matching `OPENAI_MODEL`/`OPENAI_BASE_URL` or `ANTHROPIC_MODEL`/`ANTHROPIC_BASE_URL`) when setting `features.paidModelCalls: true` with an explicit `agents.maxBudgetUsd` cap.

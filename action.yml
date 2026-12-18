@@ -10,8 +10,32 @@ inputs:
   policy-path:
     description: Optional path to Feature Racer policy JSON
     required: false
+  policy-json:
+    description: Optional inline Feature Racer control-plane policy JSON string (typically passed via GitHub Secret)
+    required: false
   signal-path:
     description: Path to intelligence signal JSON (intake phase)
+    required: false
+  signal-json:
+    description: Inline intelligence signal JSON object or array (intake phase)
+    required: false
+  capability-title:
+    description: Behavioral capability title for hands-off workflow_dispatch intake
+    required: false
+  capability-problem:
+    description: Optional behavioral problem statement for workflow_dispatch intake
+    required: false
+  capability-items:
+    description: Pipe- or newline-separated behavioral requirements for workflow_dispatch intake
+    required: false
+  target-module:
+    description: Target module path for workflow_dispatch intake
+    required: false
+  monitor:
+    description: Set to true during intake phase to poll public release notes when liveCompetitorMonitoring is enabled
+    required: false
+  seen-tags:
+    description: Optional JSON map of trackedSourceId to last processed releaseTag
     required: false
   packet:
     description: Base64 digest-bound envelope passed from the preceding job
@@ -38,10 +62,12 @@ inputs:
     description: Least-privilege token for publish phase when productionRepoWrites is enabled
     required: false
 outputs:
+  has_signal:
+    description: Whether intake produced a specification packet ("true" or "false")
   packet:
     description: Digest-bound base64 packet for the next split-privilege phase
   pr_url:
-    description: Draft PR URL or dry-run URI emitted by publish
+    description: Draft PR URL emitted by publish
 runs:
   using: node24
   main: dist/action/index.js

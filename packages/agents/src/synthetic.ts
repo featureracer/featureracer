@@ -672,7 +672,7 @@ test("createEventRoutineBus fans out events, isolates errors, and unsubscribes",
 });
 
 test("createEventRoutineBus blocks recursive routine loops beyond maxDepth", () => {
-  const bus = createEventRoutineBus({ maxDepth: 2 });
+  const bus = createEventRoutineBus({ maxDepth: 1 });
   bus.subscribe("chain.step", "self", (count) => {
     return bus.emit("chain.step", count + 1);
   });
@@ -681,7 +681,7 @@ test("createEventRoutineBus blocks recursive routine loops beyond maxDepth", () 
   assert.equal(outcome.failed, 1);
   assert.match(outcome.results[0].reason, /exceeds maxDepth/);
 
-  assert.throws(() => bus.emit("chain.step", 0, { depth: 3 }), RangeError);
+  assert.throws(() => bus.emit("chain.step", 0, { depth: 2 }), RangeError);
   assert.throws(() => bus.subscribe("", "id", () => {}), TypeError);
   assert.throws(() => bus.subscribe("evt", "id", "not-fn"), TypeError);
 });

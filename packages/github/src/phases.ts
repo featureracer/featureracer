@@ -6,6 +6,7 @@ import {
   type IntelligenceSignal,
   type ProviderName,
   type SignedHandoff,
+  sha256Hex,
   type VerificationReceipt,
 } from "@featureracer/core";
 import { verifyHandoff } from "@featureracer/handoff";
@@ -13,9 +14,10 @@ import { computePolicyDigest } from "@featureracer/policy";
 import { buildProvenanceManifest, ProvenanceLedger } from "@featureracer/provenance";
 import { FeatureRacerPipeline } from "@featureracer/runner";
 import type { GitHubTransport } from "./client.ts";
+import { publishBranchFromPatch } from "./git-publish.ts";
 import { renderDraftPrBody } from "./render.ts";
 
-const MAX_PACKET_BASE64_BYTES = 96_000;
+const MAX_PACKET_BASE64_BYTES = 196_000;
 
 export type ActionContext = {
   repository: string;
@@ -67,15 +69,20 @@ type VerifiedExecutionPacket = {
   handoff: SignedHandoff;
   agentResult: AgentResult;
   receipt: VerificationReceipt;
+  patchText: string;
+  patchTextDigest: string;
 };
 
 export function runIntakePhase(input: {
   ctx: ActionContext;
   policy: FeatureRacerPolicy;
-  signal: IntelligenceSignal;
+  signal?: IntelligenceSignal;
+  signals?: readonly IntelligenceSignal[];
 }): string {
+  const batch =
+    input.signals && input.signals.length > 0 ? input.signals : input.signal ? [input.signal] : [];
   const pipeline = new FeatureRacerPipeline({ policy: input.policy });
-  const { runId, spec } = pipeline.intakeAndDraft(input.signal, { actor: input.ctx.actor });
+  const { runId, spec } = pipeline.intakeBatchAndDraft(batch, { actor: input.ctx.actor });
   const packet: IntakePacket = {
     binding: computeActionBinding(input.ctx, input.policy),
     pipelineRunId: runId,
@@ -101,21 +108,25 @@ export function runSignPhase(input: {
   if (digestValue(parsed.spec) !== parsed.specDigest) {
     throw new Error("Intake packet specDigest mismatch.");
   }
-  const actorType =
-    input.actorType ??
-    (input.policy.approvals.mode === "automated" &&
-    input.ctx.actor === input.policy.approvals.automationPrincipal
-      ? "Automation"
-      : "User");
+  const isAutomated =
+    input.policy.approvals.mode === "automated" &&
+    !input.policy.approvals.requireHumanApproval &&
+    input.actorType !== "User";
+  const actorType: "User" | "Automation" = isAutomated ? "Automation" : "User";
+  const approvalActor = isAutomated ? input.policy.approvals.automationPrincipal : input.ctx.actor;
+  const triggerNote =
+    isAutomated && input.ctx.actor !== approvalActor ? `triggeredBy=${input.ctx.actor}` : undefined;
+  const reason = [input.reason?.trim(), triggerNote].filter(Boolean).join("; ") || undefined;
+
   const pipeline = new FeatureRacerPipeline({ policy: input.policy });
   const handoff = pipeline.approveAndSign({
     runId: parsed.pipelineRunId,
     spec: parsed.spec,
     approval: {
-      actor: input.ctx.actor,
+      actor: approvalActor,
       actorType,
       approvedAt: new Date().toISOString(),
-      ...(input.reason ? { reason: input.reason } : {}),
+      ...(reason ? { reason } : {}),
     },
     privateKeyPem: input.privateKeyPem,
   });
@@ -157,6 +168,8 @@ export async function runEngineerAndVerifyPhase(input: {
     handoff: parsed.handoff,
     agentResult: result.agentResult,
     receipt: result.verificationReceipt,
+    patchText: result.patchText,
+    patchTextDigest: sha256Hex(result.patchText),
   };
   return encodeActionPacket(out);
 }
@@ -167,6 +180,14 @@ export async function runPublishPhase(input: {
   verificationPacket: string;
   transport: GitHubTransport;
   publicKeyPem?: string;
+  targetRepoPath?: string;
+  githubToken?: string;
+  publishBranch?: (args: {
+    head: string;
+    base: string;
+    commitMessage: string;
+    patchText: string;
+  }) => void | Promise<void>;
 }): Promise<{ number: number; url: string; dryRun: boolean }> {
   const parsed = decodeActionPacket<VerifiedExecutionPacket>(input.verificationPacket);
   const expectedBinding = computeActionBinding(input.ctx, input.policy);
@@ -178,6 +199,13 @@ export async function runPublishPhase(input: {
       `Cannot publish failed verification receipt: ${parsed.receipt.violations.join("; ")}`,
     );
   }
+  if (
+    typeof parsed.patchText !== "string" ||
+    typeof parsed.patchTextDigest !== "string" ||
+    sha256Hex(parsed.patchText) !== parsed.patchTextDigest
+  ) {
+    throw new Error("Publish patchDigest mismatch: verified patch differs from packet digest.");
+  }
   if (input.publicKeyPem) {
     const handoffCheck = verifyHandoff({
       handoff: parsed.handoff,
@@ -188,6 +216,36 @@ export async function runPublishPhase(input: {
     });
     if (!handoffCheck.ok) {
       throw new Error(`Publish handoff re-verification failed: ${handoffCheck.errors.join("; ")}`);
+    }
+  }
+
+  const headBranch = `featureracer/${parsed.pipelineRunId}`;
+  const prTitle = `feat: ${parsed.handoff.spec.title}`;
+
+  if (input.transport.mode === "live") {
+    if (input.publishBranch) {
+      await input.publishBranch({
+        head: headBranch,
+        base: input.ctx.defaultBranch,
+        commitMessage: prTitle,
+        patchText: parsed.patchText,
+      });
+    } else if (input.targetRepoPath && input.githubToken) {
+      publishBranchFromPatch({
+        targetRepoPath: input.targetRepoPath,
+        repository: input.ctx.repository,
+        baseBranch: input.ctx.defaultBranch,
+        headBranch,
+        commitMessage: prTitle,
+        patchText: parsed.patchText,
+        expectedPatchDigest: parsed.receipt.patchDigest,
+        policy: input.policy,
+        githubToken: input.githubToken,
+      });
+    } else {
+      throw new Error(
+        "Live publish requires either publishBranch callback or targetRepoPath with githubToken.",
+      );
     }
   }
 
@@ -214,8 +272,8 @@ export async function runPublishPhase(input: {
 
   return input.transport.createDraftPullRequest({
     repository: input.ctx.repository,
-    title: `feat: ${parsed.handoff.spec.title}`,
-    head: `featureracer/${parsed.pipelineRunId}`,
+    title: prTitle,
+    head: headBranch,
     base: input.ctx.defaultBranch,
     body,
     draft: true,

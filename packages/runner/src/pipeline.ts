@@ -1,5 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { AgentRegistry, type CodingAgentAdapter, SyntheticCodingAgent } from "@featureracer/agents";
+import {
+  AgentRegistry,
+  AnthropicAdapter,
+  type CodingAgentAdapter,
+  OpenAICompatibleAdapter,
+  SyntheticCodingAgent,
+} from "@featureracer/agents";
 import {
   type AgentResult,
   type ApprovalRecord,
@@ -39,6 +45,8 @@ export function createRunId(prefix = "run"): string {
 export function createDefaultAgentRegistry(extraAdapters?: CodingAgentAdapter[]): AgentRegistry {
   const registry = new AgentRegistry();
   registry.register(new SyntheticCodingAgent());
+  registry.register(new OpenAICompatibleAdapter());
+  registry.register(new AnthropicAdapter());
   if (extraAdapters) {
     for (const adapter of extraAdapters) {
       registry.register(adapter);
