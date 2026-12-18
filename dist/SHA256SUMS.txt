@@ -1,0 +1,3 @@
+027a10fdc2518dc1ebdaf46d724fe2af4ea2931a4fdee58f26acc57cfe65f3e7  dist/cli.js
+9d10596ada2f88c8428a4fd5ce75cab46ebd9588dedc591cf1ee05b3e872277e  dist/action/index.js
+e5737d0c345213dcf053ac5a033d54770ba332726ede1dd9e44b32c459130b18  dist/bot/server.js
