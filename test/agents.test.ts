@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -213,5 +214,63 @@ console.log(JSON.stringify({ summary: "CLI agent finished", changedFiles: ["src/
     if (prevSecret === undefined) delete process.env.GITHUB_TOKEN;
     else process.env.GITHUB_TOKEN = prevSecret;
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SyntheticCodingAgent implements src/tool-approval.js with passing node:test suite", async () => {
+  const workDir = mkdtempSync(join(tmpdir(), "featureracer-tool-approval-"));
+  try {
+    writeFileSync(join(workDir, "package.json"), JSON.stringify({ type: "module" }), "utf8");
+    const signal: IntelligenceSignal = {
+      schemaVersion: "1.0.0",
+      intelId: "intel-tool-approval",
+      sourceKind: "synthetic_fixture",
+      sourceLabel: "synthetic-test",
+      collectedAt: "2026-12-18T12:00:00.000Z",
+      title: "Request-scoped tool approval store",
+      problemStatement: "Tool permission grants should be isolated per request and tool.",
+      desiredCapabilities: [
+        "Support allow-for-request, deny, and ask default states scoped per requestId and toolName",
+      ],
+      targetModuleHint: "src/tool-approval.js",
+    };
+
+    const keys = generateSigningKeyPair();
+    const spec = draftCleanRoomSpec(signal, DEFAULT_POLICY);
+    const handoff = signHandoff({
+      spec,
+      approval: {
+        actor: "maintainer",
+        actorType: "User",
+        approvedAt: "2026-12-18T12:00:00.000Z",
+      },
+      policy: DEFAULT_POLICY,
+      privateKeyPem: keys.privateKeyPem,
+    });
+
+    const registry = new AgentRegistry();
+    registry.register(new SyntheticCodingAgent());
+    const result = await registry.execute("synthetic", {
+      runId: "run-tool-approval-test",
+      handoff,
+      workspacePath: workDir,
+      policy: DEFAULT_POLICY,
+      timeoutMs: 5000,
+    });
+    assert.ok(result.changedFiles.includes("src/tool-approval.js"));
+    assert.ok(result.changedFiles.includes("test/tool-approval.test.js"));
+
+    // Create src/index.js export if missing so test/tool-approval.test.js resolves ../src/index.js
+    writeFileSync(
+      join(workDir, "src", "index.js"),
+      'export { createRequestApprovalStore } from "./tool-approval.js";\n',
+      "utf8",
+    );
+    execFileSync(process.execPath, ["--test", join(workDir, "test", "tool-approval.test.js")], {
+      cwd: workDir,
+      encoding: "utf8",
+    });
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
   }
 });

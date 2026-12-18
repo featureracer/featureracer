@@ -34,6 +34,7 @@
         "spec_rejected",
         "handoff_signed",
         "handoff_verified",
+        "clean_room_qa",
         "agent_executed",
         "patch_verified",
         "publish_completed"

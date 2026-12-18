@@ -1,4 +1,7 @@
 import agentResultSchema from "../../../schemas/agent-result.schema.json" with { type: "json" };
+import cleanRoomMessageSchema from "../../../schemas/clean-room-message.schema.json" with {
+  type: "json",
+};
 import cleanRoomSpecSchema from "../../../schemas/clean-room-spec.schema.json" with {
   type: "json",
 };
@@ -21,6 +24,7 @@ const SCHEMAS: Record<SchemaName, JsonSchema> = {
   policy: policySchema as JsonSchema,
   "intelligence-signal": intelligenceSignalSchema as JsonSchema,
   "clean-room-spec": cleanRoomSpecSchema as JsonSchema,
+  "clean-room-message": cleanRoomMessageSchema as JsonSchema,
   "signed-handoff": signedHandoffSchema as JsonSchema,
   "agent-result": agentResultSchema as JsonSchema,
   "verification-receipt": verificationReceiptSchema as JsonSchema,
@@ -31,6 +35,7 @@ const FILE_REF_MAP: Record<string, SchemaName> = {
   "policy.schema.json": "policy",
   "intelligence-signal.schema.json": "intelligence-signal",
   "clean-room-spec.schema.json": "clean-room-spec",
+  "clean-room-message.schema.json": "clean-room-message",
   "signed-handoff.schema.json": "signed-handoff",
   "agent-result.schema.json": "agent-result",
   "verification-receipt.schema.json": "verification-receipt",

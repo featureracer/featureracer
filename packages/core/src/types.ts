@@ -179,6 +179,7 @@ export type ProvenanceStage =
   | "spec_rejected"
   | "handoff_signed"
   | "handoff_verified"
+  | "clean_room_qa"
   | "agent_executed"
   | "patch_verified"
   | "publish_completed";
@@ -203,10 +204,31 @@ export type ProvenanceEntry = {
   metadata?: Record<string, unknown>;
 };
 
+export type CleanRoomMessageDirection = "zone_b_to_a_question" | "zone_a_to_b_answer";
+
+export type CleanRoomSenderRole = "zone_a_analyst" | "zone_b_orchestrator";
+
+export type CleanRoomMessage = {
+  schemaVersion: "1.0.0";
+  messageId: string;
+  handoffId: string;
+  direction: CleanRoomMessageDirection;
+  senderRole: CleanRoomSenderRole;
+  body: string;
+  inReplyTo?: string;
+  sentAt: string;
+  policyDigest: string;
+  bodyDigest: string;
+  keyId: string;
+  algorithm: "ed25519";
+  signature: string;
+};
+
 export type SchemaName =
   | "policy"
   | "intelligence-signal"
   | "clean-room-spec"
+  | "clean-room-message"
   | "signed-handoff"
   | "agent-result"
   | "verification-receipt"

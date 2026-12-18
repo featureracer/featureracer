@@ -77,9 +77,9 @@ Usage:
   featureracer init --dir <dir>
   featureracer policy check [--config <path>]
   featureracer intake --intel <path> [--config <path>] --out <path> [--ledger <path>]
-  featureracer approve --spec <path> --approver <actor> --key <pem> [--config <path>] --out <path> [--reason <text>] [--ledger <path>]
+  featureracer approve --spec <path> --approver <actor> [--actor-type <User|Automation>] --key <pem> [--config <path>] --out <path> [--reason <text>] [--ledger <path>]
   featureracer verify-handoff --handoff <path> --pubkey <pem> [--config <path>]
-  featureracer run --handoff <path> --pubkey <pem> --repo <path> [--config <path>] [--provider synthetic] [--ledger <path>] [--out <path>]
+  featureracer run --handoff <path> --pubkey <pem> --repo <path> [--config <path>] [--provider synthetic] [--ledger <path>] [--out <path>] [--patch-out <path>] [--pr-body-out <path>]
   featureracer provenance verify --ledger <path> [--pubkey <pem>]
   featureracer demo [--out <dir>]
   featureracer bot serve [--port <port>] [--config <path>]
@@ -190,6 +190,7 @@ async function main(): Promise<number> {
     const { values } = parseOptionArgs(argv.slice(1), {
       spec: { type: "string" },
       approver: { type: "string" },
+      "actor-type": { type: "string" },
       key: { type: "string" },
       config: { type: "string" },
       out: { type: "string" },
@@ -204,6 +205,10 @@ async function main(): Promise<number> {
     ) {
       throw new CliUsageError("approve requires --spec, --approver, --key, and --out.");
     }
+    const rawActorType = typeof values["actor-type"] === "string" ? values["actor-type"] : "User";
+    if (rawActorType !== "User" && rawActorType !== "Automation") {
+      throw new CliUsageError('Invalid --actor-type (expected "User" or "Automation").');
+    }
     const { policy } = loadPolicy(typeof values.config === "string" ? values.config : undefined);
     const ledger = new ProvenanceLedger(
       typeof values.ledger === "string" ? { filePath: resolve(values.ledger) } : undefined,
@@ -216,7 +221,7 @@ async function main(): Promise<number> {
       spec,
       approval: {
         actor: values.approver,
-        actorType: "User",
+        actorType: rawActorType,
         approvedAt: new Date().toISOString(),
         ...(typeof values.reason === "string" ? { reason: values.reason } : {}),
       },
@@ -270,6 +275,8 @@ async function main(): Promise<number> {
       provider: { type: "string" },
       ledger: { type: "string" },
       out: { type: "string" },
+      "patch-out": { type: "string" },
+      "pr-body-out": { type: "string" },
     });
     if (
       typeof values.handoff !== "string" ||
@@ -302,6 +309,26 @@ async function main(): Promise<number> {
         `${JSON.stringify(execution.verificationReceipt, null, 2)}\n`,
         "utf8",
       );
+    }
+    if (execution.verificationReceipt.passed) {
+      if (typeof values["patch-out"] === "string") {
+        const patchContent = execution.patchText.endsWith("\n")
+          ? execution.patchText
+          : `${execution.patchText}\n`;
+        writeFileSync(resolve(values["patch-out"]), patchContent, "utf8");
+      }
+      if (typeof values["pr-body-out"] === "string") {
+        const manifest = buildProvenanceManifest(ledger.all(), execution.runId);
+        const body = renderDraftPrBody({
+          handoff,
+          agentResult: execution.agentResult,
+          receipt: execution.verificationReceipt,
+          manifest,
+          maxBytes: policy.github.maxCommentBytes,
+          trackedSources: policy.intake.trackedSources,
+        });
+        writeFileSync(resolve(values["pr-body-out"]), `${body}\n`, "utf8");
+      }
     }
 
     console.log(

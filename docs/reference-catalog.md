@@ -1,15 +1,15 @@
 # Reference Catalog and Little Helper Bot Roadmap
 
-This catalog documents reference ecosystems evaluated for upcoming private clean-room testing with **Little Helper Bot** (`littlehelperbot`).
+This catalog documents reference ecosystems evaluated for private clean-room testing with **Little Helper Bot** (`littlehelperbot`).
 
 > [!NOTE]
-> All external references below are documented with `enabled: false`, `ingestionMode: "public_behavioral_only"`, `liveCompetitorMonitoring: false`, and `sourceCodeResearch: false` until explicitly authorized by the project owner. Downstream implementations never reference tracked sources or third-party repositories.
+> All external references below are strictly bound to `ingestionMode: "public_behavioral_only"` with `liveCompetitorMonitoring: false` and `sourceCodeResearch: false`. Downstream implementations, PRs, issues, and commit messages never mention tracked products or external repositories.
 
 ## Phase 1 Initial Private Target
 
-| Candidate | Status                                            | License Verification                                                                                                     | Planned Ingestion Mode             | Notes                                                                           |
-| --------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------- | ------------------------------------------------------------------------------- |
-| `openbot` | Pending repo disambiguation & owner authorization | Verify exact upstream repo (`openbot-hub/openbot`, `CopilotKit/OpenBot`, `meetopenbot/openbot`, etc.) before registering | `public_behavioral_only` (default) | First private test target for installing Feature Racer bot on `littlehelperbot` |
+| Candidate | Repository URL                           | License Classification                                          | Ingestion Mode                                                           | Observed Release | Notes                                                                |
+| --------- | ---------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------ | ---------------- | -------------------------------------------------------------------- |
+| `openbot` | `https://github.com/openbot-hub/openbot` | `PolyForm Noncommercial License 1.0.0` (`proprietary_or_other`) | `public_behavioral_only` (strictly zero source code inspection or reuse) | `v0.92.0`        | Initial clean-room test target for `littlehelperbot/littlehelperbot` |
 
 ## Future Evaluation Candidates (Documented, Disabled by Default)
 
@@ -23,6 +23,6 @@ This catalog documents reference ecosystems evaluated for upcoming private clean
 ## Onboarding Checklist for Each Tracked Product
 
 1. Confirm exact canonical URL and verify license classification (`permissive_oss`, `copyleft_oss`, `proprietary_or_other`, `unknown`).
-2. Add an entry under `intake.trackedSources[]` in the repository policy with `ingestionMode: "public_behavioral_only"`.
+2. Add an entry under `intake.trackedSources[]` in the Feature Racer control-plane policy with `ingestionMode: "public_behavioral_only"`.
 3. Capture per-release behavioral capabilities using `releaseTag` and `IntelligenceSignal` records (zero source code, zero fenced snippets, zero copyright blocks).
-4. Let Feature Racer synthesize, engineer, verify, and open standalone Draft PRs via automated or approval-gated mode.
+4. Let Feature Racer synthesize, engineer, verify, and open standalone Draft PRs via automated or approval-gated mode with zero competitor mentions.

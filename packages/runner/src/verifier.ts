@@ -23,6 +23,30 @@ type GitChangedRecord = {
   status: ChangedFileEntry["status"];
 };
 
+function formatAddedFileUnifiedDiff(filePath: string, content: string): string {
+  if (content.length === 0) {
+    return [
+      `diff --git a/${filePath} b/${filePath}`,
+      "new file mode 100644",
+      "index 0000000..e69de29",
+    ].join("\n");
+  }
+  const hasTrailingNewline = content.endsWith("\n");
+  const lines = (hasTrailingNewline ? content.slice(0, -1) : content).split("\n");
+  const out = [
+    `diff --git a/${filePath} b/${filePath}`,
+    "new file mode 100644",
+    "--- /dev/null",
+    `+++ b/${filePath}`,
+    `@@ -0,0 +1,${lines.length} @@`,
+    ...lines.map((line) => `+${line}`),
+  ];
+  if (!hasTrailingNewline) {
+    out.push("\\ No newline at end of file");
+  }
+  return out.join("\n");
+}
+
 function parseGitStatusZ(raw: string): GitChangedRecord[] {
   const tokens = raw.split("\0").filter((token) => token.length > 0);
   const records: GitChangedRecord[] = [];
@@ -144,7 +168,7 @@ export async function verifyWorkspace(input: {
     const fileBytes = Buffer.byteLength(fileText, "utf8");
     if (record.status === "added") {
       totalDiffBytes += fileBytes;
-      extraPatchChunks.push(`--- /dev/null\n+++ b/${record.path}\n${fileText}`);
+      extraPatchChunks.push(formatAddedFileUnifiedDiff(record.path, fileText));
     }
 
     changedFiles.push({ path: record.path, status: record.status, bytes: fileBytes });
@@ -199,6 +223,9 @@ export async function verifyWorkspace(input: {
   };
 
   assertValidSchema("verification-receipt", receipt);
-  const combinedPatch = [trackedDiff.trim(), ...extraPatchChunks].filter(Boolean).join("\n\n");
+  const rawCombined = [trackedDiff.replace(/\n+$/, ""), ...extraPatchChunks]
+    .filter(Boolean)
+    .join("\n");
+  const combinedPatch = rawCombined ? `${rawCombined}\n` : "";
   return { receipt, patchText: combinedPatch };
 }

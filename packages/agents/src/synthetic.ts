@@ -89,6 +89,107 @@ test("buildRateLimitHeaders validates non-negative integers and bounds", () => {
 });
 `;
 
+const TOOL_APPROVAL_MODULE_SOURCE = `/**
+ * Manages request-scoped tool authorization decisions without leaking permissions
+ * across distinct request IDs or tool names.
+ */
+export function createRequestApprovalStore() {
+  /** @type {Map<string, Map<string, "allow-for-request" | "deny">>} */
+  const store = new Map();
+
+  function assertNonEmptyString(value, label) {
+    if (typeof value !== "string" || value.trim().length === 0) {
+      throw new TypeError(\`\${label} must be a non-empty string\`);
+    }
+    return value.trim();
+  }
+
+  function setDecision(requestId, toolName, decision) {
+    const reqKey = assertNonEmptyString(requestId, "requestId");
+    const toolKey = assertNonEmptyString(toolName, "toolName");
+    let entries = store.get(reqKey);
+    if (!entries) {
+      entries = new Map();
+      store.set(reqKey, entries);
+    }
+    entries.set(toolKey, decision);
+  }
+
+  return {
+    /**
+     * Grants single-request permission for a specific tool.
+     * @param {string} requestId
+     * @param {string} toolName
+     */
+    allowForRequest(requestId, toolName) {
+      setDecision(requestId, toolName, "allow-for-request");
+    },
+
+    /**
+     * Denies execution of a specific tool within a request.
+     * @param {string} requestId
+     * @param {string} toolName
+     */
+    denyForRequest(requestId, toolName) {
+      setDecision(requestId, toolName, "deny");
+    },
+
+    /**
+     * Evaluates the approval state for a tool within a request.
+     * @param {string} requestId
+     * @param {string} toolName
+     * @returns {"allow-for-request" | "deny" | "ask"}
+     */
+    checkApproval(requestId, toolName) {
+      const reqKey = assertNonEmptyString(requestId, "requestId");
+      const toolKey = assertNonEmptyString(toolName, "toolName");
+      return store.get(reqKey)?.get(toolKey) ?? "ask";
+    },
+
+    /**
+     * Clears all stored decisions for a completed or cancelled request.
+     * @param {string} requestId
+     */
+    clearRequest(requestId) {
+      const reqKey = assertNonEmptyString(requestId, "requestId");
+      store.delete(reqKey);
+    },
+  };
+}
+`;
+
+const TOOL_APPROVAL_TEST_SOURCE = `import assert from "node:assert/strict";
+import test from "node:test";
+import { createRequestApprovalStore } from "../src/index.js";
+
+test("createRequestApprovalStore defaults to ask and scopes grants per request and tool", () => {
+  const approvals = createRequestApprovalStore();
+  assert.equal(approvals.checkApproval("req-1", "fs.write"), "ask");
+
+  approvals.allowForRequest("req-1", "fs.write");
+  assert.equal(approvals.checkApproval("req-1", "fs.write"), "allow-for-request");
+  assert.equal(approvals.checkApproval("req-1", "net.fetch"), "ask");
+  assert.equal(approvals.checkApproval("req-2", "fs.write"), "ask");
+});
+
+test("createRequestApprovalStore supports deny overrides and request cleanup", () => {
+  const approvals = createRequestApprovalStore();
+  approvals.allowForRequest("req-9", "shell.exec");
+  approvals.denyForRequest("req-9", "shell.exec");
+  assert.equal(approvals.checkApproval("req-9", "shell.exec"), "deny");
+
+  approvals.clearRequest("req-9");
+  assert.equal(approvals.checkApproval("req-9", "shell.exec"), "ask");
+});
+
+test("createRequestApprovalStore rejects invalid identifiers", () => {
+  const approvals = createRequestApprovalStore();
+  assert.throws(() => approvals.allowForRequest("", "fs.write"), TypeError);
+  assert.throws(() => approvals.checkApproval("req-1", "   "), TypeError);
+  assert.throws(() => approvals.clearRequest(null), TypeError);
+});
+`;
+
 export class SyntheticCodingAgent implements CodingAgentAdapter {
   readonly provider = "synthetic" as const;
   readonly model = "synthetic-clean-room-v1";
@@ -107,6 +208,7 @@ export class SyntheticCodingAgent implements CodingAgentAdapter {
 
     const isRateLimitFeature =
       spec.targetModule === "src/rate-limit.js" || spec.title.toLowerCase().includes("ratelimit");
+    const isToolApprovalFeature = spec.targetModule === "src/tool-approval.js";
 
     if (isRateLimitFeature) {
       const targetRel = spec.targetModule;
@@ -131,6 +233,30 @@ export class SyntheticCodingAgent implements CodingAgentAdapter {
       const testAbs = safeWorkspaceTarget(request.workspacePath, testRel);
       mkdirSync(dirname(testAbs), { recursive: true });
       writeFileSync(testAbs, RATE_LIMIT_TEST_SOURCE, "utf8");
+      changedFiles.push(testRel);
+    } else if (isToolApprovalFeature) {
+      const targetRel = spec.targetModule;
+      const targetAbs = safeWorkspaceTarget(request.workspacePath, targetRel);
+      mkdirSync(dirname(targetAbs), { recursive: true });
+      writeFileSync(targetAbs, TOOL_APPROVAL_MODULE_SOURCE, "utf8");
+      changedFiles.push(targetRel);
+
+      const indexRel = "src/index.js";
+      const indexAbs = safeWorkspaceTarget(request.workspacePath, indexRel);
+      if (existsSync(indexAbs)) {
+        const currentIndex = readFileSync(indexAbs, "utf8");
+        const exportLine = 'export { createRequestApprovalStore } from "./tool-approval.js";';
+        if (!currentIndex.includes(exportLine)) {
+          const updated = `${currentIndex.trimEnd()}\n${exportLine}\n`;
+          writeFileSync(indexAbs, updated, "utf8");
+          changedFiles.push(indexRel);
+        }
+      }
+
+      const testRel = "test/tool-approval.test.js";
+      const testAbs = safeWorkspaceTarget(request.workspacePath, testRel);
+      mkdirSync(dirname(testAbs), { recursive: true });
+      writeFileSync(testAbs, TOOL_APPROVAL_TEST_SOURCE, "utf8");
       changedFiles.push(testRel);
     } else {
       const targetRel = spec.targetModule;

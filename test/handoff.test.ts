@@ -8,7 +8,9 @@ import {
   draftCleanRoomSpec,
   draftCleanRoomSpecFromSignals,
   generateSigningKeyPair,
+  sendCleanRoomMessage,
   signHandoff,
+  verifyCleanRoomMessage,
   verifyHandoff,
   writeKeyPairFiles,
 } from "@featureracer/handoff";
@@ -152,4 +154,86 @@ test("writeKeyPairFiles sets restrictive 0600 permissions on private key", () =>
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("CleanRoomChannel signs behavioral Q&A and blocks code, taint, or competitor mentions", () => {
+  const analystKeys = generateSigningKeyPair();
+  const orchestratorKeys = generateSigningKeyPair();
+
+  const question = sendCleanRoomMessage({
+    handoffId: "handoff-spec-tool-approval",
+    direction: "zone_b_to_a_question",
+    senderRole: "zone_b_orchestrator",
+    body: "Should checkApproval return ask or deny when clearRequest has removed prior request overrides?",
+    policy: DEFAULT_POLICY,
+    privateKeyPem: orchestratorKeys.privateKeyPem,
+  });
+  assert.equal(
+    verifyCleanRoomMessage({
+      message: question,
+      publicKeyPem: orchestratorKeys.publicKeyPem,
+      expectedHandoffId: "handoff-spec-tool-approval",
+      trustedKeyIds: [orchestratorKeys.keyId],
+      trackedSources: DEFAULT_POLICY.intake.trackedSources,
+    }).ok,
+    true,
+  );
+
+  const answer = sendCleanRoomMessage({
+    handoffId: "handoff-spec-tool-approval",
+    direction: "zone_a_to_b_answer",
+    senderRole: "zone_a_analyst",
+    inReplyTo: question.messageId,
+    body: "Returning ask after clearRequest ensures each new request starts with neutral default prompting.",
+    policy: DEFAULT_POLICY,
+    privateKeyPem: analystKeys.privateKeyPem,
+  });
+  assert.equal(
+    verifyCleanRoomMessage({
+      message: answer,
+      publicKeyPem: analystKeys.publicKeyPem,
+      expectedHandoffId: "handoff-spec-tool-approval",
+    }).ok,
+    true,
+  );
+
+  // Code block must be blocked across the two-bot wall
+  assert.throws(
+    () =>
+      sendCleanRoomMessage({
+        handoffId: "handoff-spec-tool-approval",
+        direction: "zone_a_to_b_answer",
+        senderRole: "zone_a_analyst",
+        body: "Use ```js\nreturn 'ask';\n``` for fallback.",
+        policy: DEFAULT_POLICY,
+        privateKeyPem: analystKeys.privateKeyPem,
+      }),
+    /source code or taint/,
+  );
+
+  // Competitor mention must be blocked across the two-bot wall
+  assert.throws(
+    () =>
+      sendCleanRoomMessage({
+        handoffId: "handoff-spec-tool-approval",
+        direction: "zone_a_to_b_answer",
+        senderRole: "zone_a_analyst",
+        body: "Behavior follows Reference API Gateway Alpha behavior.",
+        policy: DEFAULT_POLICY,
+        privateKeyPem: analystKeys.privateKeyPem,
+      }),
+    /competitor\/copy reference/,
+  );
+
+  // Tampered message body fails signature & digest check
+  const tampered = structuredClone(answer);
+  tampered.body = "Tampered guidance bypassing original behavior.";
+  assert.equal(
+    verifyCleanRoomMessage({
+      message: tampered,
+      publicKeyPem: analystKeys.publicKeyPem,
+      expectedHandoffId: "handoff-spec-tool-approval",
+    }).ok,
+    false,
+  );
 });
