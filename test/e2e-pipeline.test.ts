@@ -1,0 +1,131 @@
+import assert from "node:assert/strict";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { IntelligenceSignal, SignedHandoff } from "@featureracer/core";
+import { generateSigningKeyPair } from "@featureracer/handoff";
+import { DEFAULT_POLICY } from "@featureracer/policy";
+import { buildProvenanceManifest, ProvenanceLedger } from "@featureracer/provenance";
+import { FeatureRacerPipeline, safeGit } from "@featureracer/runner";
+
+const approvedSignal = JSON.parse(
+  readFileSync(
+    new URL("../fixtures/intelligence/approved-rate-limit-header.json", import.meta.url),
+    "utf8",
+  ),
+) as IntelligenceSignal;
+
+const taintedSignal = JSON.parse(
+  readFileSync(
+    new URL("../fixtures/intelligence/tainted-source-code-leak.json", import.meta.url),
+    "utf8",
+  ),
+) as IntelligenceSignal;
+
+const fixtureTargetRepo = new URL("../fixtures/target-repo", import.meta.url).pathname;
+
+test("end-to-end clean-room pipeline engineers, tests, and verifies feature in isolated sandbox", async () => {
+  const workDir = mkdtempSync(join(tmpdir(), "featureracer-e2e-"));
+  const repoCopy = join(workDir, "target-repo");
+  const ledgerPath = join(workDir, "provenance.jsonl");
+
+  try {
+    cpSync(fixtureTargetRepo, repoCopy, { recursive: true });
+    safeGit(repoCopy, ["init", "-b", "main"]);
+    safeGit(repoCopy, ["config", "user.name", "Test User"]);
+    safeGit(repoCopy, ["config", "user.email", "test@featureracer.local"]);
+    safeGit(repoCopy, ["add", "."]);
+    safeGit(repoCopy, ["commit", "-m", "chore: initial target repo"]);
+    const baseHead = safeGit(repoCopy, ["rev-parse", "HEAD"]).trim();
+
+    const keys = generateSigningKeyPair();
+    const policy = structuredClone(DEFAULT_POLICY);
+    policy.approvals.trustedKeyIds = [keys.keyId];
+
+    const ledger = new ProvenanceLedger({ filePath: ledgerPath });
+    const pipeline = new FeatureRacerPipeline({ policy, ledger });
+
+    // Zone A: intake + spec synthesis
+    const { runId, spec } = pipeline.intakeAndDraft(approvedSignal, {
+      actor: "maintainer",
+      signingKeyPem: keys.privateKeyPem,
+    });
+
+    // Approval + Ed25519 handoff
+    const handoff = pipeline.approveAndSign({
+      runId,
+      spec,
+      approval: {
+        actor: "maintainer",
+        actorType: "User",
+        approvedAt: "2026-12-18T11:30:00.000Z",
+        reason: "Clean-room API gateway improvement",
+      },
+      privateKeyPem: keys.privateKeyPem,
+    });
+
+    // Zone B: isolated engineering + independent test verification
+    const execution = await pipeline.engineerAndVerify({
+      runId,
+      handoff,
+      publicKeyPem: keys.publicKeyPem,
+      targetRepoPath: repoCopy,
+      provider: "synthetic",
+    });
+
+    assert.equal(execution.verificationReceipt.passed, true);
+    assert.equal(execution.verificationReceipt.violations.length, 0);
+    assert.equal(execution.verificationReceipt.checks.length, 1);
+    assert.equal(execution.verificationReceipt.checks[0]?.passed, true);
+    assert.ok(execution.patchText.includes("buildRateLimitHeaders"));
+
+    // Confirm target repo remained completely untouched!
+    assert.equal(safeGit(repoCopy, ["rev-parse", "HEAD"]).trim(), baseHead);
+    assert.equal(existsSync(join(repoCopy, "src/rate-limit.js")), false);
+
+    // Confirm provenance chain integrity
+    const keyMap = new Map([[keys.keyId, keys.publicKeyPem]]);
+    assert.deepEqual(ledger.verify(keyMap), { valid: true, errors: [] });
+    const manifest = buildProvenanceManifest(ledger.all(), runId);
+    assert.equal(manifest.entryCount, 7);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("pipeline blocks tainted intelligence and tampered handoffs before sandbox execution", async () => {
+  const keys = generateSigningKeyPair();
+  const ledger = new ProvenanceLedger();
+  const pipeline = new FeatureRacerPipeline({ policy: DEFAULT_POLICY, ledger });
+
+  assert.throws(() => pipeline.intakeAndDraft(taintedSignal), /CLEAN_ROOM_TAINT/);
+
+  const { runId, spec } = pipeline.intakeAndDraft(approvedSignal);
+  const handoff = pipeline.approveAndSign({
+    runId,
+    spec,
+    approval: {
+      actor: "maintainer",
+      actorType: "User",
+      approvedAt: "2026-12-18T11:30:00.000Z",
+    },
+    privateKeyPem: keys.privateKeyPem,
+  });
+
+  const tampered: SignedHandoff = structuredClone(handoff);
+  tampered.spec.title = "Bypassed title";
+
+  await assert.rejects(
+    () =>
+      pipeline.engineerAndVerify({
+        runId,
+        handoff: tampered,
+        publicKeyPem: keys.publicKeyPem,
+        targetRepoPath: fixtureTargetRepo,
+      }),
+    /Handoff verification failed/,
+  );
+
+  assert.deepEqual(ledger.verify(), { valid: true, errors: [] });
+});

@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.featureracer-state/
+*.pem
+coverage/
+.DS_Store

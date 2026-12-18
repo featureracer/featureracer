@@ -1,0 +1,204 @@
+import { execFile } from "node:child_process";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { promisify } from "node:util";
+import {
+  assertValidSchema,
+  type ChangedFileEntry,
+  type CheckExecution,
+  digestValue,
+  type FeatureRacerPolicy,
+  isProtectedPath,
+  type SignedHandoff,
+  sanitizeForDisplay,
+  type VerificationReceipt,
+} from "@featureracer/core";
+import { computePolicyDigest, evaluatePatch, type PatchFileReport } from "@featureracer/policy";
+import { createSanitizedEnv, safeGit } from "./sandbox.ts";
+
+const execFileAsync = promisify(execFile);
+
+type GitChangedRecord = {
+  path: string;
+  status: ChangedFileEntry["status"];
+};
+
+function parseGitStatusZ(raw: string): GitChangedRecord[] {
+  const tokens = raw.split("\0").filter((token) => token.length > 0);
+  const records: GitChangedRecord[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token || token.length < 4) continue;
+    const xy = token.slice(0, 2);
+    const filePath = token.slice(3);
+    if (xy.startsWith("R") || xy.endsWith("R")) {
+      records.push({ path: filePath, status: "renamed" });
+      i += 1; // Skip old path token emitted after rename.
+    } else if (xy === "??" || xy.includes("A")) {
+      records.push({ path: filePath, status: "added" });
+    } else if (xy.includes("D")) {
+      records.push({ path: filePath, status: "deleted" });
+    } else {
+      records.push({ path: filePath, status: "modified" });
+    }
+  }
+  return records.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+async function runCheckCommand(
+  workspacePath: string,
+  command: string[],
+  timeoutMs: number,
+): Promise<CheckExecution> {
+  const [binary, ...args] = command;
+  if (!binary) {
+    return {
+      command,
+      exitCode: 1,
+      passed: false,
+      durationMs: 0,
+      outputSnippet: "Empty check command.",
+    };
+  }
+  const start = Date.now();
+  try {
+    const { stdout, stderr } = await execFileAsync(binary, args, {
+      cwd: workspacePath,
+      env: createSanitizedEnv(),
+      timeout: timeoutMs,
+      maxBuffer: 512 * 1024,
+      encoding: "utf8",
+    });
+    const combined = sanitizeForDisplay(`${stdout}\n${stderr}`.trim());
+    return {
+      command,
+      exitCode: 0,
+      passed: true,
+      durationMs: Math.max(1, Date.now() - start),
+      outputSnippet: combined.slice(0, 3900),
+    };
+  } catch (err) {
+    const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+    const combined = sanitizeForDisplay(
+      `${e.stdout ?? ""}\n${e.stderr ?? ""}\n${e.message ?? ""}`.trim(),
+    );
+    return {
+      command,
+      exitCode: typeof e.code === "number" ? e.code : 1,
+      passed: false,
+      durationMs: Math.max(1, Date.now() - start),
+      outputSnippet: combined.slice(0, 3900),
+    };
+  }
+}
+
+export async function verifyWorkspace(input: {
+  runId: string;
+  handoff: SignedHandoff;
+  workspacePath: string;
+  policy: FeatureRacerPolicy;
+}): Promise<{ receipt: VerificationReceipt; patchText: string }> {
+  const { runId, handoff, workspacePath, policy } = input;
+  const absRoot = resolve(workspacePath);
+  const statusOutput = safeGit(workspacePath, ["status", "--porcelain=v1", "-z", "-uall"]);
+  const records = parseGitStatusZ(statusOutput);
+  const trackedDiff = safeGit(workspacePath, ["diff", "--no-ext-diff", "--no-textconv", "HEAD"]);
+
+  const changedFiles: ChangedFileEntry[] = [];
+  const patchReports: PatchFileReport[] = [];
+  const digestInputs: Array<{ path: string; status: string; content: string }> = [];
+  const extraPatchChunks: string[] = [];
+  const violations: string[] = [];
+  let totalDiffBytes = Buffer.byteLength(trackedDiff, "utf8");
+
+  for (const record of records) {
+    if (isProtectedPath(record.path)) {
+      violations.push(`Protected path touched: ${record.path}`);
+      changedFiles.push({ path: record.path, status: record.status, bytes: 0 });
+      patchReports.push({ path: record.path, status: record.status, bytes: 0, addedContent: "" });
+      continue;
+    }
+
+    const absFile = resolve(absRoot, record.path);
+    if (!absFile.startsWith(`${absRoot}/`)) {
+      violations.push(`Path escapes workspace: ${record.path}`);
+      continue;
+    }
+
+    if (record.status === "deleted" || !existsSync(absFile)) {
+      changedFiles.push({ path: record.path, status: record.status, bytes: 0 });
+      patchReports.push({ path: record.path, status: record.status, bytes: 0, addedContent: "" });
+      digestInputs.push({ path: record.path, status: record.status, content: "" });
+      continue;
+    }
+
+    const stats = lstatSync(absFile);
+    if (stats.isSymbolicLink()) {
+      violations.push(`Symlink file prohibited in candidate patch: ${record.path}`);
+      changedFiles.push({ path: record.path, status: record.status, bytes: 0 });
+      patchReports.push({ path: record.path, status: record.status, bytes: 0, addedContent: "" });
+      continue;
+    }
+
+    const fileText = readFileSync(absFile, "utf8");
+    const fileBytes = Buffer.byteLength(fileText, "utf8");
+    if (record.status === "added") {
+      totalDiffBytes += fileBytes;
+      extraPatchChunks.push(`--- /dev/null\n+++ b/${record.path}\n${fileText}`);
+    }
+
+    changedFiles.push({ path: record.path, status: record.status, bytes: fileBytes });
+    patchReports.push({
+      path: record.path,
+      status: record.status,
+      bytes: fileBytes,
+      addedContent: fileText,
+    });
+    digestInputs.push({ path: record.path, status: record.status, content: fileText });
+  }
+
+  const patchDecision = evaluatePatch(policy, {
+    files: patchReports,
+    diffBytes: totalDiffBytes,
+  });
+  if (!patchDecision.allowed) {
+    violations.push(...patchDecision.reasons);
+  }
+
+  const checks: CheckExecution[] = [];
+  if (violations.length === 0) {
+    for (const command of policy.verification.requiredChecks) {
+      const checkResult = await runCheckCommand(
+        workspacePath,
+        command,
+        policy.verification.checkTimeoutMs,
+      );
+      checks.push(checkResult);
+      if (!checkResult.passed) {
+        violations.push(
+          `Check failed (${command.join(" ")}) with exit code ${checkResult.exitCode}.`,
+        );
+      }
+    }
+  }
+
+  const patchDigest = digestValue(digestInputs);
+  const receipt: VerificationReceipt = {
+    schemaVersion: "1.0.0",
+    runId,
+    handoffId: handoff.handoffId,
+    policyDigest: computePolicyDigest(policy),
+    specDigest: handoff.specDigest,
+    patchDigest,
+    passed: violations.length === 0 && checks.every((c) => c.passed),
+    changedFiles,
+    diffBytes: totalDiffBytes,
+    checks,
+    violations,
+    verifiedAt: new Date().toISOString(),
+  };
+
+  assertValidSchema("verification-receipt", receipt);
+  const combinedPatch = [trackedDiff.trim(), ...extraPatchChunks].filter(Boolean).join("\n\n");
+  return { receipt, patchText: combinedPatch };
+}

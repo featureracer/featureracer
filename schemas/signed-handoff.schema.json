@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://featureracer.dev/schemas/signed-handoff.schema.json",
+  "title": "SignedHandoff",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "handoffId",
+    "issuedAt",
+    "expiresAt",
+    "policyDigest",
+    "specDigest",
+    "payloadDigest",
+    "keyId",
+    "algorithm",
+    "signature",
+    "approval",
+    "spec"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "1.0.0" },
+    "handoffId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    "issuedAt": { "type": "string", "format": "date-time" },
+    "expiresAt": { "type": "string", "format": "date-time" },
+    "policyDigest": { "type": "string", "format": "sha256" },
+    "specDigest": { "type": "string", "format": "sha256" },
+    "payloadDigest": { "type": "string", "format": "sha256" },
+    "keyId": {
+      "type": "string",
+      "pattern": "^ed25519:[0-9a-f]{16}$"
+    },
+    "algorithm": { "const": "ed25519" },
+    "signature": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{40,200}$"
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actor", "actorType", "approvedAt"],
+      "properties": {
+        "actor": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "actorType": { "const": "User" },
+        "approvedAt": { "type": "string", "format": "date-time" },
+        "reason": { "type": "string", "maxLength": 500 }
+      }
+    },
+    "spec": { "$ref": "clean-room-spec.schema.json" }
+  }
+}

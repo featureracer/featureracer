@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "1.0.0",
+  "intelId": "intel-rate-limit-headers",
+  "sourceKind": "synthetic_fixture",
+  "sourceLabel": "internal-api-gateway-feedback",
+  "collectedAt": "2026-12-18T10:00:00.000Z",
+  "title": "Standardized HTTP RateLimit and Retry-After header builder",
+  "problemStatement": "API callers need consistent, RFC-aligned RateLimit and Retry-After response headers so client SDKs can back off predictably before hitting quota limits.",
+  "desiredCapabilities": [
+    "Format standardized RateLimit-Limit, RateLimit-Remaining, and RateLimit-Reset headers from integer quota inputs",
+    "Emit Retry-After header in whole seconds when remaining quota reaches zero",
+    "Validate non-negative integer inputs and reject invalid quota payloads with descriptive errors",
+    "Return a fresh immutable plain header object with lowercase or standard HTTP header names"
+  ],
+  "targetModuleHint": "src/rate-limit.js",
+  "constraints": [
+    "Zero external runtime dependencies",
+    "Preserve existing src/headers.js exports unchanged",
+    "Provide deterministic unit tests using node:test"
+  ]
+}

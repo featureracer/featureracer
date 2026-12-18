@@ -1,0 +1,23 @@
+{
+  "action": "created",
+  "repository": {
+    "full_name": "featureracer/sandbox-demo",
+    "default_branch": "main"
+  },
+  "issue": {
+    "number": 42,
+    "title": "Feature intelligence intake thread"
+  },
+  "comment": {
+    "id": 9003,
+    "body": "@featureracer approve intel-rate-limit-headers",
+    "user": {
+      "login": "untrusted-contributor",
+      "type": "User"
+    }
+  },
+  "sender": {
+    "login": "untrusted-contributor",
+    "type": "User"
+  }
+}

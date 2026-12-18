@@ -1,0 +1,21 @@
+{
+  "name": "@featureracer/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "featureracer": "../../dist/cli.js"
+  },
+  "exports": {
+    ".": "./src/cli.ts"
+  },
+  "dependencies": {
+    "@featureracer/agents": "workspace:*",
+    "@featureracer/core": "workspace:*",
+    "@featureracer/github": "workspace:*",
+    "@featureracer/handoff": "workspace:*",
+    "@featureracer/policy": "workspace:*",
+    "@featureracer/provenance": "workspace:*",
+    "@featureracer/runner": "workspace:*"
+  }
+}

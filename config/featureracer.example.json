@@ -1,0 +1,39 @@
+{
+  "schemaVersion": "1.0.0",
+  "features": {
+    "liveCompetitorMonitoring": false,
+    "sourceCodeResearch": false,
+    "paidModelCalls": false,
+    "productionRepoWrites": false,
+    "externalCliAgents": false
+  },
+  "intake": {
+    "allowedSourceKinds": ["synthetic_fixture", "internal_prd", "customer_feedback"],
+    "maxSignalBytes": 65536
+  },
+  "approvals": {
+    "requireHumanApproval": true,
+    "allowedApprovers": ["hongkongkiwi", "release-maintainer"],
+    "handoffTtlSeconds": 7200,
+    "trustedKeyIds": []
+  },
+  "agents": {
+    "allowedProviders": ["synthetic"],
+    "maxBudgetUsd": 0,
+    "allowedCliBinaries": [],
+    "timeoutMs": 60000
+  },
+  "verification": {
+    "maxChangedFiles": 15,
+    "maxDiffBytes": 131072,
+    "forbiddenPathPrefixes": [".github/", "deploy/"],
+    "requiredChecks": [["node", "--test"]],
+    "checkTimeoutMs": 60000
+  },
+  "github": {
+    "allowedRepos": ["featureracer/sandbox-demo", "featureracer/example-service"],
+    "draftPrOnly": true,
+    "botMention": "@featureracer",
+    "maxCommentBytes": 32768
+  }
+}

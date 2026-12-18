@@ -1,0 +1,10 @@
+{
+  "schemaVersion": "1.0.0",
+  "intelId": "intel-live-scrape-blocked",
+  "sourceKind": "live_web_scrape",
+  "sourceLabel": "disabled-live-monitor",
+  "collectedAt": "2026-12-18T10:10:00.000Z",
+  "title": "Unapproved live competitor monitoring fixture",
+  "problemStatement": "Simulated live competitor changelog monitoring signal that must be blocked when liveCompetitorMonitoring is false.",
+  "desiredCapabilities": ["Must be blocked by deterministic kill-switch evaluation"]
+}

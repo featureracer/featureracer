@@ -1,0 +1,40 @@
+{
+  "name": "featureracer-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Feature Racer: clean-room product intelligence to independently engineered features",
+  "type": "module",
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "build": "node scripts/build.ts",
+    "test:dist": "node scripts/test-dist.ts",
+    "demo": "node apps/cli/src/cli.ts demo",
+    "bot": "node apps/github-bot/src/server-main.ts",
+    "check": "pnpm run lint && pnpm run typecheck && pnpm run test && pnpm run build && pnpm run test:dist"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@featureracer/agents": "workspace:*",
+    "@featureracer/cli": "workspace:*",
+    "@featureracer/core": "workspace:*",
+    "@featureracer/github": "workspace:*",
+    "@featureracer/github-bot": "workspace:*",
+    "@featureracer/handoff": "workspace:*",
+    "@featureracer/policy": "workspace:*",
+    "@featureracer/provenance": "workspace:*",
+    "@featureracer/runner": "workspace:*",
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  }
+}

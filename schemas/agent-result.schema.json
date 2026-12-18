@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://featureracer.dev/schemas/agent-result.schema.json",
+  "title": "AgentResult",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "runId",
+    "handoffId",
+    "specDigest",
+    "provider",
+    "model",
+    "promptDigest",
+    "summary",
+    "changedFiles",
+    "estimatedCostUsd",
+    "durationMs",
+    "completedAt"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "1.0.0" },
+    "runId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    "handoffId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    "specDigest": { "type": "string", "format": "sha256" },
+    "provider": {
+      "type": "string",
+      "enum": ["synthetic", "openai-compatible", "anthropic", "external-cli"]
+    },
+    "model": { "type": "string", "minLength": 1, "maxLength": 120 },
+    "promptDigest": { "type": "string", "format": "sha256" },
+    "summary": { "type": "string", "minLength": 5, "maxLength": 2000 },
+    "changedFiles": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "items": { "type": "string", "minLength": 1, "maxLength": 500 }
+    },
+    "estimatedCostUsd": { "type": "number", "minimum": 0 },
+    "durationMs": { "type": "integer", "minimum": 0 },
+    "completedAt": { "type": "string", "format": "date-time" }
+  }
+}

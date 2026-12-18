@@ -1,0 +1,44 @@
+name: Feature Racer
+description: Clean-room product intelligence to independently engineered features across split-privilege jobs.
+branding:
+  icon: shield
+  color: green
+inputs:
+  phase:
+    description: Exactly one of intake, sign, engineer, or publish
+    required: true
+  policy-path:
+    description: Optional path to Feature Racer policy JSON
+    required: false
+  signal-path:
+    description: Path to intelligence signal JSON (intake phase)
+    required: false
+  packet:
+    description: Base64 digest-bound envelope passed from the preceding job
+    required: false
+  signing-key:
+    description: Ed25519 private key PEM (sign phase only)
+    required: false
+  public-key:
+    description: Ed25519 public key PEM (engineer phase)
+    required: false
+  provider:
+    description: Coding agent provider (defaults to synthetic)
+    default: synthetic
+  target-repo:
+    description: Target repository path inside runner (engineer phase)
+    required: false
+  reason:
+    description: Optional approval note (sign phase)
+    required: false
+  github-token:
+    description: Least-privilege token for publish phase when productionRepoWrites is enabled
+    required: false
+outputs:
+  packet:
+    description: Digest-bound base64 packet for the next split-privilege phase
+  pr_url:
+    description: Draft PR URL or dry-run URI emitted by publish
+runs:
+  using: node24
+  main: dist/action/index.js

@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "1.0.0",
+  "intelId": "intel-tainted-leak",
+  "sourceKind": "synthetic_fixture",
+  "sourceLabel": "leaked-snippet-test",
+  "collectedAt": "2026-12-18T10:05:00.000Z",
+  "title": "Tainted snippet fixture for clean-room rejection testing",
+  "problemStatement": "Referenced competitor source at https://github.com/example-competitor/repo/blob/main/rate.ts: ```ts\nexport function buildRateLimitHeaders() { return {}; }\n```",
+  "desiredCapabilities": ["Reject this input during clean-room taint evaluation"],
+  "targetModuleHint": "src/rate-limit.js"
+}

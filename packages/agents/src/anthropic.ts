@@ -1,0 +1,98 @@
+import { type AgentResult, sanitizeForDisplay } from "@featureracer/core";
+import {
+  type AgentExecutionRequest,
+  type CodingAgentAdapter,
+  loadAgentPrompt,
+} from "./contract.ts";
+import { applyWorkspaceEdits, type FileEditProposal } from "./openai-compatible.ts";
+
+export class AnthropicAdapter implements CodingAgentAdapter {
+  readonly provider = "anthropic" as const;
+  readonly model: string;
+  readonly isPaid = true;
+  readonly requiresExternalCli = false;
+  private readonly baseUrl: string;
+  private readonly apiKeyEnvVar: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly fixedCostEstimateUsd: number;
+
+  constructor(options?: {
+    model?: string;
+    baseUrl?: string;
+    apiKeyEnvVar?: string;
+    fetchImpl?: typeof fetch;
+    estimatedCostUsd?: number;
+  }) {
+    this.model = options?.model ?? "claude-sonnet-4-5";
+    this.baseUrl = (options?.baseUrl ?? "https://api.anthropic.com/v1").replace(/\/+$/, "");
+    this.apiKeyEnvVar = options?.apiKeyEnvVar ?? "ANTHROPIC_API_KEY";
+    this.fetchImpl = options?.fetchImpl ?? fetch;
+    this.fixedCostEstimateUsd = options?.estimatedCostUsd ?? 0.08;
+  }
+
+  estimateCostUsd(): number {
+    return this.fixedCostEstimateUsd;
+  }
+
+  async execute(request: AgentExecutionRequest): Promise<AgentResult> {
+    if (!request.policy.features.paidModelCalls) {
+      throw new Error("AnthropicAdapter blocked: features.paidModelCalls is false.");
+    }
+    const apiKey = process.env[this.apiKeyEnvVar];
+    if (!apiKey) {
+      throw new Error(`Missing required environment variable ${this.apiKeyEnvVar}.`);
+    }
+
+    const start = Date.now();
+    const prompt = loadAgentPrompt("feature-engineer.md");
+    const response = await this.fetchImpl(`${this.baseUrl}/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model: this.model,
+        max_tokens: 4096,
+        system: prompt.text,
+        messages: [{ role: "user", content: JSON.stringify({ spec: request.handoff.spec }) }],
+      }),
+      signal: AbortSignal.timeout(request.timeoutMs),
+    });
+
+    if (!response.ok) {
+      const errText = sanitizeForDisplay(await response.text());
+      throw new Error(`Anthropic request failed (${response.status}): ${errText.slice(0, 200)}`);
+    }
+
+    const data = (await response.json()) as {
+      content?: Array<{ type?: string; text?: string }>;
+    };
+    const text = data.content?.find((item) => item.type === "text")?.text;
+    if (!text) {
+      throw new Error("Anthropic response missing text content block.");
+    }
+
+    const proposal = JSON.parse(text) as FileEditProposal;
+    if (!proposal || typeof proposal.summary !== "string" || !Array.isArray(proposal.files)) {
+      throw new Error("Invalid edit proposal JSON from Anthropic provider.");
+    }
+
+    const changedFiles = applyWorkspaceEdits(request.workspacePath, proposal.files);
+    return {
+      schemaVersion: "1.0.0",
+      runId: request.runId,
+      handoffId: request.handoff.handoffId,
+      specDigest: request.handoff.specDigest,
+      provider: this.provider,
+      model: this.model,
+      promptDigest: prompt.digest,
+      summary: sanitizeForDisplay(proposal.summary).slice(0, 2000),
+      changedFiles,
+      estimatedCostUsd: this.fixedCostEstimateUsd,
+      durationMs: Math.max(1, Date.now() - start),
+      completedAt: new Date().toISOString(),
+    };
+  }
+}

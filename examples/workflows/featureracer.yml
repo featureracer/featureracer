@@ -1,0 +1,99 @@
+name: Feature Racer Clean-Room Pipeline
+
+on:
+  issue_comment:
+    types: [created]
+
+# Empty top-level permissions; each job requests only the minimum scope required.
+permissions: {}
+
+jobs:
+  intake:
+    if: >-
+      github.event.issue.pull_request == null &&
+      github.event.comment.user.type == 'User' &&
+      startsWith(github.event.comment.body, '@featureracer approve ') &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      packet: ${{ steps.intake.outputs.packet }}
+    steps:
+      # Pin third-party actions to full commit SHAs before enabling in production.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - id: intake
+        uses: ./
+        with:
+          phase: intake
+          policy-path: config/featureracer.default.json
+          signal-path: fixtures/intelligence/approved-rate-limit-header.json
+
+  sign:
+    needs: intake
+    runs-on: ubuntu-latest
+    environment: featureracer-signer
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    outputs:
+      packet: ${{ steps.sign.outputs.packet }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - id: sign
+        uses: ./
+        with:
+          phase: sign
+          policy-path: config/featureracer.default.json
+          packet: ${{ needs.intake.outputs.packet }}
+          signing-key: ${{ secrets.FEATURERACER_SIGNING_PRIVATE_KEY }}
+
+  engineer:
+    needs: sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      packet: ${{ steps.engineer.outputs.packet }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - id: engineer
+        uses: ./
+        with:
+          phase: engineer
+          policy-path: config/featureracer.default.json
+          provider: synthetic
+          packet: ${{ needs.sign.outputs.packet }}
+          public-key: ${{ vars.FEATURERACER_SIGNING_PUBLIC_KEY }}
+
+  publish:
+    needs: engineer
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    concurrency:
+      group: featureracer-publish-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: ./
+        with:
+          phase: publish
+          policy-path: config/featureracer.default.json
+          packet: ${{ needs.engineer.outputs.packet }}
+          public-key: ${{ vars.FEATURERACER_SIGNING_PUBLIC_KEY }}
+          github-token: ${{ github.token }}

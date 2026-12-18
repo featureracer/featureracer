@@ -1,0 +1,20 @@
+{
+  "name": "@featureracer/github-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./handler": "./src/handler.ts",
+    "./server": "./src/server.ts",
+    "./action": "./src/action.ts"
+  },
+  "dependencies": {
+    "@featureracer/agents": "workspace:*",
+    "@featureracer/core": "workspace:*",
+    "@featureracer/github": "workspace:*",
+    "@featureracer/handoff": "workspace:*",
+    "@featureracer/policy": "workspace:*",
+    "@featureracer/provenance": "workspace:*",
+    "@featureracer/runner": "workspace:*"
+  }
+}
