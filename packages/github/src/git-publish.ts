@@ -10,6 +10,7 @@ import {
 } from "@featureracer/core";
 import { evaluatePublish } from "@featureracer/policy";
 import { createSanitizedEnv, safeGit } from "@featureracer/runner";
+import { buildGitAuthEnv } from "./upstream-state.ts";
 
 export type PublishBranchInput = {
   targetRepoPath: string;
@@ -146,9 +147,6 @@ export function publishBranchFromPatch(input: PublishBranchInput): PublishBranch
     if (input.remoteUrl) {
       safeGit(repoDir, ["push", "--force", input.remoteUrl, refspec]);
     } else if (input.githubToken) {
-      const basicAuth = Buffer.from(`x-access-token:${input.githubToken}`, "utf8").toString(
-        "base64",
-      );
       const remote = `https://github.com/${input.repository}.git`;
       execFileSync(
         "git",
@@ -157,8 +155,6 @@ export function publishBranchFromPatch(input: PublishBranchInput): PublishBranch
           "core.hooksPath=/dev/null",
           "-c",
           "core.fsmonitor=false",
-          "-c",
-          `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basicAuth}`,
           "push",
           "--force",
           remote,
@@ -168,7 +164,7 @@ export function publishBranchFromPatch(input: PublishBranchInput): PublishBranch
           cwd: repoDir,
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
-          env: createSanitizedEnv(),
+          env: createSanitizedEnv(buildGitAuthEnv(remote, input.githubToken)),
         },
       );
     }

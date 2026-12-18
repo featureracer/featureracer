@@ -33,6 +33,13 @@ test("scanSecrets detects secrets and redacts previews", () => {
   const sanitized = sanitizeForDisplay(`leak ${fakeGithubToken}\u001b[31mred`);
   assert.ok(!sanitized.includes(fakeGithubToken));
   assert.ok(!sanitized.includes("\u001b"));
+
+  const fakeBasic = "AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46MTIzNDU2";
+  assert.equal(
+    scanSecrets(fakeBasic).some((f) => f.rule === "http_auth_header"),
+    true,
+  );
+  assert.equal(sanitizeForDisplay(`header ${fakeBasic}`), "header [REDACTED]");
 });
 
 test("scanCleanRoomTaint detects fenced code, competitor URLs, copyrights, and prompt injection", () => {

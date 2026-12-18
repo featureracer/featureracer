@@ -9,6 +9,10 @@ const SECRET_RULES: ReadonlyArray<{ rule: string; pattern: RegExp }> = [
   { rule: "slack_token", pattern: /xox[baprs]-[\w-]{12,}/ },
   { rule: "aws_access_key", pattern: /(?:AKIA|ASIA)[A-Z0-9]{16}/ },
   { rule: "private_key_block", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+  {
+    rule: "http_auth_header",
+    pattern: /authorization\s*[:=]\s*(?:basic|bearer)\s+[A-Za-z0-9+/_=-]{12,}/i,
+  },
   { rule: "credential_url", pattern: /:\/\/[^/\s:@]+:[^/\s@]+@[^\s/]+/ },
   {
     rule: "inline_secret_assignment",

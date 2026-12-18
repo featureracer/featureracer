@@ -2,10 +2,10 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sha256Hex } from "@featureracer/core";
+import { sanitizeForDisplay, sha256Hex } from "@featureracer/core";
 import { createSanitizedEnv } from "@featureracer/runner";
 
-export const OPAQUE_STATE_REF = "refs/featureracer/state";
+export const OPAQUE_STATE_REF = "refs/heads/featureracer-state";
 const OPAQUE_HEX16_RE = /^[a-f0-9]{16}$/;
 
 export function computeOpaqueSourceKey(sourceId: string): string {
@@ -31,24 +31,28 @@ export function validateOpaqueStateMap(raw: unknown): Record<string, string> {
   return validated;
 }
 
-function buildRemoteUrlAndAuth(
-  repository: string,
-  remoteUrl?: string,
-  githubToken?: string,
-): { remote: string; authArgs: string[] } {
-  const remote = remoteUrl ?? `https://github.com/${repository}.git`;
-  const authArgs =
-    githubToken && remote.startsWith("https://github.com/")
-      ? [
-          "-c",
-          `http.https://github.com/.extraheader=AUTHORIZATION: basic ${Buffer.from(`x-access-token:${githubToken}`, "utf8").toString("base64")}`,
-        ]
-      : [];
-  return { remote, authArgs };
+/**
+ * Builds sanitized Git environment variables for HTTPS token auth without exposing secrets in argv.
+ */
+export function buildGitAuthEnv(remoteUrl: string, githubToken?: string): Record<string, string> {
+  if (!githubToken || !remoteUrl.startsWith("https://github.com/")) {
+    return { GIT_TERMINAL_PROMPT: "0" };
+  }
+  const basicAuth = Buffer.from(`x-access-token:${githubToken}`, "utf8").toString("base64");
+  return {
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basicAuth}`,
+  };
+}
+
+function buildRemoteUrl(repository: string, remoteUrl?: string): string {
+  return remoteUrl ?? `https://github.com/${repository}.git`;
 }
 
 /**
- * Loads the opaque 16-char hash state map from hidden Git ref `refs/featureracer/state`
+ * Loads the opaque 16-char hash state map from orphan branch `refs/heads/featureracer-state`
  * (merged with optional seed JSON), storing zero product names or release strings.
  */
 export function loadOpaqueUpstreamState(input: {
@@ -67,14 +71,10 @@ export function loadOpaqueUpstreamState(input: {
   }
 
   const tempRoot = mkdtempSync(join(tmpdir(), "featureracer-state-load-"));
-  const { remote, authArgs } = buildRemoteUrlAndAuth(
-    input.repository,
-    input.remoteUrl,
-    input.githubToken,
-  );
+  const remote = buildRemoteUrl(input.repository, input.remoteUrl);
 
   try {
-    const env = createSanitizedEnv();
+    const env = createSanitizedEnv(buildGitAuthEnv(remote, input.githubToken));
     execFileSync("git", ["init"], { cwd: tempRoot, env, stdio: "ignore" });
     try {
       execFileSync(
@@ -84,7 +84,6 @@ export function loadOpaqueUpstreamState(input: {
           "core.hooksPath=/dev/null",
           "-c",
           "core.fsmonitor=false",
-          ...authArgs,
           "fetch",
           "--depth=1",
           remote,
@@ -112,7 +111,7 @@ export function loadOpaqueUpstreamState(input: {
 }
 
 /**
- * Persists only 16-char hex source->release digests as an orphan commit on `refs/featureracer/state`.
+ * Persists only 16-char hex source->release digests as an orphan commit on `refs/heads/featureracer-state`.
  */
 export function saveOpaqueUpstreamState(input: {
   repository: string;
@@ -129,14 +128,11 @@ export function saveOpaqueUpstreamState(input: {
   }
 
   const tempRoot = mkdtempSync(join(tmpdir(), "featureracer-state-save-"));
-  const { remote, authArgs } = buildRemoteUrlAndAuth(
-    input.repository,
-    input.remoteUrl,
-    input.githubToken,
-  );
+  const remote = buildRemoteUrl(input.repository, input.remoteUrl);
 
   try {
     const env = createSanitizedEnv({
+      ...buildGitAuthEnv(remote, input.githubToken),
       GIT_AUTHOR_NAME: "Feature Racer",
       GIT_AUTHOR_EMAIL: "featureracer@users.noreply.github.com",
       GIT_COMMITTER_NAME: "Feature Racer",
@@ -150,21 +146,32 @@ export function saveOpaqueUpstreamState(input: {
       env,
       stdio: "ignore",
     });
-    execFileSync(
-      "git",
-      [
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.fsmonitor=false",
-        ...authArgs,
-        "push",
-        "--force",
-        remote,
-        `HEAD:${OPAQUE_STATE_REF}`,
-      ],
-      { cwd: tempRoot, env, stdio: ["ignore", "pipe", "pipe"] },
-    );
+    try {
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-c",
+          "core.fsmonitor=false",
+          "push",
+          "--force",
+          remote,
+          `HEAD:${OPAQUE_STATE_REF}`,
+        ],
+        { cwd: tempRoot, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+      );
+    } catch (err) {
+      const stderrText =
+        err && typeof err === "object" && "stderr" in err
+          ? String((err as { stderr?: string | Buffer }).stderr ?? "")
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      throw new Error(
+        `Failed to push opaque upstream state to ${OPAQUE_STATE_REF}: ${sanitizeForDisplay(stderrText).replace(/\s+/g, " ").trim().slice(0, 200)}`,
+      );
+    }
     return { pushed: true, state: cleanState };
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });

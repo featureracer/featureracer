@@ -8,6 +8,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { FeatureRacerPolicy, IntelligenceSignal } from "@featureracer/core";
 import {
+  buildGitAuthEnv,
   buildSignalFromIssue,
   classifyIssueReport,
   computeOpaqueReleaseKey,
@@ -969,7 +970,16 @@ test("scoped GitHub App auth, opaque upstream state, Rust barrel conflicts, and 
     fetchImpl: async () => new Response(null, { status: 204 }),
   });
 
-  // 2. Opaque refs/featureracer/state ledger round-trip & hex-only validation
+  // 2. Opaque refs/heads/featureracer-state ledger round-trip & hex-only validation
+  const authEnv = buildGitAuthEnv(
+    "https://github.com/littlehelperbot/littlehelperbot.git",
+    "tok_test_123",
+  );
+  assert.equal(authEnv.GIT_TERMINAL_PROMPT, "0");
+  assert.equal(authEnv.GIT_CONFIG_COUNT, "1");
+  assert.equal(authEnv.GIT_CONFIG_KEY_0, "http.https://github.com/.extraheader");
+  assert.match(authEnv.GIT_CONFIG_VALUE_0 ?? "", /^AUTHORIZATION: basic /);
+
   const stateRoot = mkdtempSync(join(tmpdir(), "featureracer-opaque-state-"));
   const stateRemote = join(stateRoot, "remote.git");
   try {
@@ -994,7 +1004,7 @@ test("scoped GitHub App auth, opaque upstream state, Rust barrel conflicts, and 
       remoteUrl: stateRemote,
     });
     assert.deepEqual(loaded, { [srcKey]: relKey });
-    const rawStateJson = execFileSync("git", ["show", "refs/featureracer/state:state.json"], {
+    const rawStateJson = execFileSync("git", ["show", "refs/heads/featureracer-state:state.json"], {
       cwd: stateRemote,
       encoding: "utf8",
     });

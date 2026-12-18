@@ -25,6 +25,7 @@ import { evaluatePrAutomation } from "@featureracer/policy";
 import { createSanitizedEnv } from "@featureracer/runner";
 import type { GitHubTransport, PullRequestSummary } from "./client.ts";
 import { GitHubOperationError } from "./transient.ts";
+import { buildGitAuthEnv } from "./upstream-state.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -69,29 +70,21 @@ function resolvePrAutomationConfig(policy: FeatureRacerPolicy): PrAutomationPoli
   };
 }
 
-function buildAuthArgs(remoteUrl: string, githubToken?: string): string[] {
-  if (!githubToken || !remoteUrl.startsWith("https://github.com/")) {
-    return [];
-  }
-  const basicAuth = Buffer.from(`x-access-token:${githubToken}`, "utf8").toString("base64");
-  return ["-c", `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basicAuth}`];
-}
-
 function gitRun(
   cwd: string,
   args: string[],
   options?: { remoteUrl?: string; githubToken?: string; extraEnv?: Record<string, string> },
 ): string {
-  const authArgs = options?.remoteUrl ? buildAuthArgs(options.remoteUrl, options.githubToken) : [];
+  const authEnv = options?.remoteUrl ? buildGitAuthEnv(options.remoteUrl, options.githubToken) : {};
   return execFileSync(
     "git",
-    ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...authArgs, ...args],
+    ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
     {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: 8 * 1024 * 1024,
-      env: createSanitizedEnv(options?.extraEnv),
+      env: createSanitizedEnv({ ...authEnv, ...options?.extraEnv }),
     },
   );
 }
