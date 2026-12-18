@@ -18,6 +18,7 @@ import {
   evaluateApproval,
   evaluateIntelligenceIntake,
   evaluateSpecDraft,
+  resolveTargetStack,
 } from "@featureracer/policy";
 import { deriveKeyId, derivePublicKeyPem } from "./keys.ts";
 
@@ -108,7 +109,10 @@ export function draftCleanRoomSpecFromSignals(
     30,
   );
   const constraints = dedupeStrings(
-    signals.flatMap((s) => s.constraints ?? []),
+    [
+      ...signals.flatMap((s) => s.constraints ?? []),
+      ...(policy.targetProject?.basicRequirements ?? []),
+    ],
     15,
   );
   const acceptanceCriteria = dedupeStrings(
@@ -121,10 +125,16 @@ export function draftCleanRoomSpecFromSignals(
 
   const summary = options?.summary ?? primary.problemStatement;
 
+  const fallbackTargetModule = policy.targetProject?.primaryLanguage
+    ? (() => {
+        const resolved = resolveTargetStack({ policy });
+        return `${resolved.moduleDir}/feature${resolved.ext}`;
+      })()
+    : "src/feature.js";
   const targetModule =
     options?.targetModule ??
     signals.find((s) => s.targetModuleHint)?.targetModuleHint ??
-    "src/feature.js";
+    fallbackTargetModule;
 
   const primaryRef = provenanceRefs[0];
   if (!primaryRef) {

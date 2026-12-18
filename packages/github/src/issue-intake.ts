@@ -1,6 +1,5 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import {
+  type FeatureRacerPolicy,
   type IntelligenceSignal,
   sanitizeForDisplay,
   scanCleanRoomTaint,
@@ -8,6 +7,7 @@ import {
   scanSecrets,
   type TrackedProductSource,
 } from "@featureracer/core";
+import { resolveTargetStack } from "@featureracer/policy";
 
 export type IssueClassification = {
   cleanTitle: string;
@@ -16,27 +16,32 @@ export type IssueClassification = {
   reasons: string[];
 };
 
-function detectIssueModuleHint(title: string, targetRepoPath?: string): string {
-  const isRust =
-    Boolean(targetRepoPath) &&
-    (existsSync(join(targetRepoPath as string, "Cargo.toml")) ||
-      existsSync(join(targetRepoPath as string, "src", "lib.rs")));
-  const slug =
+function detectIssueModuleHint(
+  title: string,
+  targetRepoPath?: string,
+  policy?: FeatureRacerPolicy,
+): string {
+  const stack = resolveTargetStack({ policy, targetRepoPath, upstreamHints: [title] });
+  const snakeCase =
+    stack.language === "rust" ||
+    stack.language === "python" ||
+    stack.language === "zig" ||
+    stack.language === "go";
+  const sep = snakeCase ? "_" : "-";
+  let slug =
     title
       .toLowerCase()
-      .replace(/[^a-z0-9]+/g, isRust ? "_" : "-")
+      .replace(/[^a-z0-9]+/g, sep)
       .replace(/^[_-]+|[_-]+$/g, "")
       .split(/[_-]+/)
       .filter(Boolean)
       .slice(0, 4)
-      .join(isRust ? "_" : "-") || "issue_capability";
+      .join(sep) || (snakeCase ? "issue_capability" : "issue-capability");
 
-  if (isRust) {
-    const coreCrate = join(targetRepoPath as string, "crates", "lhb-core", "src");
-    const safeIdent = /^[a-z]/.test(slug) ? slug : `mod_${slug}`;
-    return existsSync(coreCrate) ? `crates/lhb-core/src/${safeIdent}.rs` : `src/${safeIdent}.rs`;
+  if (snakeCase && !/^[a-z]/.test(slug)) {
+    slug = `mod_${slug}`;
   }
-  return `src/${slug}.js`;
+  return `${stack.moduleDir}/${slug}${stack.ext}`;
 }
 
 /**
@@ -106,6 +111,7 @@ export function buildSignalFromIssue(input: {
   issue: { number?: number; title: string; body?: string | null };
   headCommitSha: string;
   targetRepoPath?: string;
+  policy?: FeatureRacerPolicy;
   trackedSources?: readonly TrackedProductSource[];
 }): IntelligenceSignal {
   if (!/^[a-f0-9]{40,64}$/i.test(input.headCommitSha)) {
@@ -147,7 +153,11 @@ export function buildSignalFromIssue(input: {
     title: classification.cleanTitle,
     problemStatement: cleanBody.slice(0, 1500),
     desiredCapabilities,
-    targetModuleHint: detectIssueModuleHint(classification.cleanTitle, input.targetRepoPath),
+    targetModuleHint: detectIssueModuleHint(
+      classification.cleanTitle,
+      input.targetRepoPath,
+      input.policy,
+    ),
     constraints: [`baseRevision:${input.headCommitSha.toLowerCase()}`],
   };
 }

@@ -1122,6 +1122,23 @@ test("scoped GitHub App auth, opaque upstream state, Rust barrel conflicts, and 
     });
     assert.match(featSignal.targetModuleHint ?? "", /^crates\/lhb-core\/src\/.+\.rs$/);
     assert.deepEqual(featSignal.constraints, [`baseRevision:${"a".repeat(64)}`]);
+
+    // 6. Empty repo with autoBootstrapEmptyRepo emits Cargo.toml signal without advancing opaqueSeenState
+    const emptyRepoDir = mkdtempSync(join(tmpdir(), "fr-empty-repo-"));
+    try {
+      const bootRes = await fetchPublicReleaseSignals({
+        policy: monitorPolicy,
+        targetRepoPath: emptyRepoDir,
+        maxReleasesPerRun: 1,
+        fetchImpl: fakeFetch,
+      });
+      assert.equal(bootRes.signals.length, 1);
+      assert.equal(bootRes.signals[0]?.targetModuleHint, "Cargo.toml");
+      assert.match(bootRes.signals[0]?.intelId ?? "", /^intel-bootstrap-workspace-/);
+      assert.deepEqual(bootRes.nextOpaqueState, {});
+    } finally {
+      rmSync(emptyRepoDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(rustRepoStub, { recursive: true, force: true });
   }

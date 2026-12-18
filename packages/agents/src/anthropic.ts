@@ -1,4 +1,5 @@
 import { type AgentResult, sanitizeForDisplay } from "@featureracer/core";
+import { resolveTargetStack } from "@featureracer/policy";
 import {
   type AgentExecutionRequest,
   type CodingAgentAdapter,
@@ -53,6 +54,10 @@ export class AnthropicAdapter implements CodingAgentAdapter {
     const start = Date.now();
     const prompt = loadAgentPrompt("feature-engineer.md");
     const workspace = collectWorkspaceContext(request.workspacePath);
+    const targetStack = resolveTargetStack({
+      policy: request.policy,
+      targetRepoPath: request.workspacePath,
+    });
     const response = await this.fetchImpl(`${this.baseUrl}/messages`, {
       method: "POST",
       headers: {
@@ -69,6 +74,7 @@ export class AnthropicAdapter implements CodingAgentAdapter {
             role: "user",
             content: JSON.stringify({
               spec: request.handoff.spec,
+              targetStack,
               workspace,
               ...(request.repairContext ? { repairContext: request.repairContext } : {}),
             }),

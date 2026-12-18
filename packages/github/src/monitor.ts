@@ -1,14 +1,14 @@
-import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
 import {
   type FeatureRacerPolicy,
   type IntelligenceSignal,
+  type StackLanguage,
   sanitizeForDisplay,
   scanCleanRoomTaint,
   scanDownstreamMentions,
   scanSecrets,
   type TrackedProductSource,
 } from "@featureracer/core";
+import { type ResolvedTargetStack, resolveTargetStack } from "@featureracer/policy";
 import {
   GitHubOperationError,
   isTransientStatus,
@@ -89,32 +89,29 @@ const RUST_KEYWORDS = new Set([
   "while",
 ]);
 
+const SNAKE_CASE_LANGUAGES = new Set<StackLanguage>(["rust", "python", "zig", "go"]);
+
 export type TargetModuleConfig = {
-  language: "rust" | "javascript";
+  language: StackLanguage;
   moduleDir: string;
-  ext: ".rs" | ".js";
+  ext: string;
+  repoHasManifest: boolean;
+  stack: ResolvedTargetStack;
 };
 
-export function detectTargetModuleConfig(targetRepoPath?: string): TargetModuleConfig {
-  if (!targetRepoPath) {
-    return { language: "javascript", moduleDir: "src", ext: ".js" };
-  }
-  if (existsSync(join(targetRepoPath, "Cargo.toml"))) {
-    const preferredCoreLib = join(targetRepoPath, "crates", "lhb-core", "src", "lib.rs");
-    if (existsSync(preferredCoreLib)) {
-      return { language: "rust", moduleDir: "crates/lhb-core/src", ext: ".rs" };
-    }
-    const cratesDir = join(targetRepoPath, "crates");
-    if (existsSync(cratesDir)) {
-      for (const entry of readdirSync(cratesDir).sort()) {
-        if (existsSync(join(cratesDir, entry, "src", "lib.rs"))) {
-          return { language: "rust", moduleDir: `crates/${entry}/src`, ext: ".rs" };
-        }
-      }
-    }
-    return { language: "rust", moduleDir: "src", ext: ".rs" };
-  }
-  return { language: "javascript", moduleDir: "src", ext: ".js" };
+export function detectTargetModuleConfig(
+  targetRepoPath?: string,
+  policy?: FeatureRacerPolicy,
+  upstreamHints?: readonly string[],
+): TargetModuleConfig {
+  const stack = resolveTargetStack({ policy, targetRepoPath, upstreamHints });
+  return {
+    language: stack.language,
+    moduleDir: stack.moduleDir,
+    ext: stack.ext,
+    repoHasManifest: stack.repoHasManifest,
+    stack,
+  };
 }
 
 function collectSensitiveTokens(
@@ -230,12 +227,11 @@ function deriveCleanTargetModule(title: string, moduleConfig: TargetModuleConfig
     .split(/[^a-z0-9]+/)
     .filter((w) => w.length >= 2)
     .slice(0, 4);
-  const sep = moduleConfig.language === "rust" ? "_" : "-";
-  let slug =
-    words.join(sep) ||
-    (moduleConfig.language === "rust" ? "release_capability" : "release-capability");
-  if (moduleConfig.language === "rust") {
-    if (!/^[a-z]/.test(slug) || RUST_KEYWORDS.has(slug)) {
+  const snakeCase = SNAKE_CASE_LANGUAGES.has(moduleConfig.language);
+  const sep = snakeCase ? "_" : "-";
+  let slug = words.join(sep) || (snakeCase ? "release_capability" : "release-capability");
+  if (snakeCase) {
+    if (!/^[a-z]/.test(slug) || (moduleConfig.language === "rust" && RUST_KEYWORDS.has(slug))) {
       slug = `cap_${slug}`;
     }
   }
@@ -254,6 +250,7 @@ export function sanitizeReleaseNotesToBehavioralSignal(input: {
   body?: string;
   publishedAt?: string;
   targetRepoPath?: string;
+  policy?: FeatureRacerPolicy;
 }): IntelligenceSignal {
   const bullets = extractBullets(input.body ?? "", input.source, input.allSources);
   const strippedReleaseName = stripSourceIdentity(
@@ -276,7 +273,10 @@ export function sanitizeReleaseNotesToBehavioralSignal(input: {
           "Implement independent local-first runtime module matching observed behavioral capability with unit tests",
         ];
 
-  const moduleConfig = detectTargetModuleConfig(input.targetRepoPath);
+  const moduleConfig = detectTargetModuleConfig(input.targetRepoPath, input.policy, [
+    title,
+    ...desiredCapabilities,
+  ]);
   const targetModuleHint = deriveCleanTargetModule(title, moduleConfig);
 
   const hashSuffix = computeOpaqueReleaseKey(input.source.sourceId, input.tagName).slice(0, 8);
@@ -409,17 +409,78 @@ export async function fetchPublicReleaseSignals(input: {
       continue;
     }
 
-    signals.push(
-      sanitizeReleaseNotesToBehavioralSignal({
-        source,
-        allSources,
-        tagName: json.tag_name,
-        releaseName: json.name,
-        body: json.body,
-        publishedAt: json.published_at,
+    const releaseSignal = sanitizeReleaseNotesToBehavioralSignal({
+      source,
+      allSources,
+      tagName: json.tag_name,
+      releaseName: json.name,
+      body: json.body,
+      publishedAt: json.published_at,
+      targetRepoPath: input.targetRepoPath,
+      policy: input.policy,
+    });
+
+    if (input.targetRepoPath) {
+      const resolvedStack = resolveTargetStack({
+        policy: input.policy,
         targetRepoPath: input.targetRepoPath,
-      }),
-    );
+        upstreamHints: [releaseSignal.title, ...releaseSignal.desiredCapabilities],
+      });
+      if (!resolvedStack.repoHasManifest && resolvedStack.autoBootstrapEmptyRepo) {
+        const bootstrapKey = computeOpaqueReleaseKey(source.sourceId, json.tag_name).slice(0, 8);
+        const manifestTarget =
+          resolvedStack.language === "rust"
+            ? "Cargo.toml"
+            : resolvedStack.language === "go"
+              ? "go.mod"
+              : "package.json";
+        const bootstrapCaps = [
+          `Scaffold clean ${resolvedStack.language} workspace targeting ${resolvedStack.formFactors.join(", ")}`,
+          `Include offline verification tests runnable via ${resolvedStack.defaultCheckCommand.join(" ")}`,
+          ...(resolvedStack.containerized
+            ? [
+                "Include multi-stage container build configuration for server and interactive workflows",
+              ]
+            : []),
+          ...resolvedStack.basicRequirements.slice(0, 4),
+          ...releaseSignal.desiredCapabilities.slice(0, 2),
+        ].slice(0, 20);
+        const bootstrapSignal: IntelligenceSignal = {
+          schemaVersion: "1.0.0",
+          intelId: `intel-bootstrap-workspace-${bootstrapKey}`,
+          sourceKind: "public_docs",
+          sourceLabel: "public-release-notes",
+          trackedSourceId: source.sourceId,
+          releaseTag: json.tag_name,
+          collectedAt: json.published_at || new Date().toISOString(),
+          title: `Bootstrap clean ${resolvedStack.language} workspace architecture`.slice(0, 140),
+          problemStatement: `Initialize an empty repository with a self-hostable ${resolvedStack.language} workspace (${resolvedStack.formFactors.join(", ")})${resolvedStack.containerized ? " with container packaging" : ""} prior to clean-room feature ingestion.`,
+          desiredCapabilities: bootstrapCaps,
+          targetModuleHint: manifestTarget,
+        };
+        const bootTaint = scanCleanRoomTaint(bootstrapSignal);
+        const bootSecrets = scanSecrets(bootstrapSignal);
+        const bootMentions = scanDownstreamMentions(
+          {
+            title: bootstrapSignal.title,
+            problemStatement: bootstrapSignal.problemStatement,
+            desiredCapabilities: bootstrapSignal.desiredCapabilities,
+            targetModuleHint: bootstrapSignal.targetModuleHint,
+          },
+          allSources,
+        );
+        if (bootTaint.length > 0 || bootSecrets.length > 0 || bootMentions.length > 0) {
+          throw new Error(
+            `Bootstrap signal failed clean-room checks (${bootTaint.length} taint, ${bootSecrets.length} secrets, ${bootMentions.length} mentions).`,
+          );
+        }
+        // Leave nextOpaqueState unchanged so the actual upstream release is ingested after bootstrap merges.
+        signals.push(bootstrapSignal);
+        break;
+      }
+    }
+
+    signals.push(releaseSignal);
     nextOpaqueState[sourceKey] = releaseKey;
 
     if (signals.length >= maxPerRun) {

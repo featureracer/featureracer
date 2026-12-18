@@ -3,7 +3,9 @@ import {
   canonicalJson,
   digestValue,
   type FeatureRacerPolicy,
+  isProtectedPath,
   scanCleanRoomTaint,
+  scanDownstreamMentions,
   scanSecrets,
   validateAgainstSchema,
 } from "@featureracer/core";
@@ -88,6 +90,51 @@ export function parsePolicy(raw: unknown): {
       ) {
         invariantErrors.push(
           `Tracked source "${source.sourceId}" cannot use licensed_oss_reference unless licenseClass is permissive_oss, spdxLicense is an allowlisted permissive SPDX ID, and features.sourceCodeResearch is true`,
+        );
+      }
+    }
+  }
+
+  if (policy.targetProject) {
+    const tp = policy.targetProject;
+    if (tp.stackResolutionMode === "explicit" && !tp.primaryLanguage) {
+      invariantErrors.push(
+        'targetProject.primaryLanguage is required when targetProject.stackResolutionMode is "explicit"',
+      );
+    }
+    if (new Set(tp.languagePreference).size !== tp.languagePreference.length) {
+      invariantErrors.push("targetProject.languagePreference must not contain duplicate values");
+    }
+    if (tp.formFactors && new Set(tp.formFactors).size !== tp.formFactors.length) {
+      invariantErrors.push("targetProject.formFactors must not contain duplicate values");
+    }
+    if (tp.moduleDir) {
+      const normalizedDir = tp.moduleDir.replace(/\/+$/, "");
+      const hasForbiddenPrefix = policy.verification.forbiddenPathPrefixes.some(
+        (prefix) =>
+          `${normalizedDir}/`.startsWith(prefix) || prefix.startsWith(`${normalizedDir}/`),
+      );
+      if (
+        !normalizedDir ||
+        isProtectedPath(normalizedDir) ||
+        isProtectedPath(`${normalizedDir}/probe`) ||
+        tp.moduleDir.includes("..") ||
+        tp.moduleDir.startsWith("/") ||
+        hasForbiddenPrefix
+      ) {
+        invariantErrors.push("targetProject.moduleDir must be a safe workspace-relative directory");
+      }
+    }
+    if (tp.basicRequirements && tp.basicRequirements.length > 0) {
+      const reqSecrets = scanSecrets(tp.basicRequirements);
+      const reqTaint = scanCleanRoomTaint(tp.basicRequirements);
+      const reqMentions = scanDownstreamMentions(
+        { requirements: tp.basicRequirements },
+        policy.intake.trackedSources,
+      );
+      if (reqSecrets.length > 0 || reqTaint.length > 0 || reqMentions.length > 0) {
+        invariantErrors.push(
+          "targetProject.basicRequirements contains disallowed secret, clean-room taint, or tracked source mentions",
         );
       }
     }

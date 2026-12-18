@@ -383,6 +383,7 @@ async function runAction(): Promise<void> {
       issue: { number: issueNumber, title: issueTitle, body: issueBody },
       headCommitSha,
       targetRepoPath,
+      policy,
       trackedSources: policy.intake.trackedSources,
     });
     appendFileSync(

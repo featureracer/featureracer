@@ -61,5 +61,11 @@
     "draftPrOnly": true,
     "botMention": "@featureracer",
     "maxCommentBytes": 16384
+  },
+  "targetProject": {
+    "stackResolutionMode": "infer_if_empty",
+    "languagePreference": ["rust", "go", "typescript", "javascript", "python"],
+    "containerized": true,
+    "autoBootstrapEmptyRepo": true
   }
 }

@@ -44,6 +44,21 @@ export type PrAutomationPolicy = {
   maxFixAttempts: number;
 };
 
+export type StackLanguage = "rust" | "go" | "zig" | "typescript" | "javascript" | "python";
+
+export type TargetFormFactor = "cli" | "tui" | "server" | "desktop" | "library" | "web";
+
+export type TargetProjectPolicy = {
+  stackResolutionMode: "explicit" | "infer_if_empty";
+  primaryLanguage?: StackLanguage;
+  languagePreference: StackLanguage[];
+  formFactors?: TargetFormFactor[];
+  containerized: boolean;
+  basicRequirements?: string[];
+  moduleDir?: string;
+  autoBootstrapEmptyRepo: boolean;
+};
+
 export type FeatureRacerPolicy = {
   schemaVersion: "1.0.0";
   features: FeatureFlags;
@@ -82,6 +97,7 @@ export type FeatureRacerPolicy = {
     maxCommentBytes: number;
     prAutomation?: PrAutomationPolicy;
   };
+  targetProject?: TargetProjectPolicy;
 };
 
 export type IntelligenceSignal = {

@@ -51,3 +51,11 @@ To keep tracked source lists and legal metadata completely outside target produc
 4. Upstream release monitoring (`monitor: "true"`) persists only 16-character SHA-256 source/release digests to the hidden Git ref `refs/featureracer/state` so downstream repositories contain zero tracked source names or release tags.
 5. `phase: issue-intake` classifies inbound issues (`enhancement`, `bug`, `question`) and binds clean actionable requests to the current default-branch revision, while `phase: app-check` validates App credentials.
 6. Optionally configure `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` (and matching `OPENAI_MODEL`/`OPENAI_BASE_URL` or `ANTHROPIC_MODEL`/`ANTHROPIC_BASE_URL`) when setting `features.paidModelCalls: true` with an explicit `agents.maxBudgetUsd` cap.
+
+## Target Stack and Empty-Repo Bootstrap
+
+Optional policy section `targetProject` keeps downstream repositories hands-off after initial setup while allowing explicit overrides when desired:
+
+- `stackResolutionMode`: `"infer_if_empty"` (default) inspects existing repository manifests (`Cargo.toml`, `go.mod`, `build.zig`, `tsconfig.json`, `package.json`, `pyproject.toml`), otherwise checks `basicRequirements` for an explicit language, and otherwise infers from upstream behavioral cues using `languagePreference`. `"explicit"` requires `primaryLanguage`.
+- `languagePreference`: efficiency-first ordered list defaulting to `["rust", "go", "typescript", "javascript", "python"]` (preferring Rust unless pure browser frontend cues appear without native/server/CLI/TUI/desktop/agent signals).
+- `formFactors`, `containerized` (default `true`), `basicRequirements`, `moduleDir`, and `autoBootstrapEmptyRepo` (default `true`): automatically emit a clean workspace scaffold signal before ingesting releases when a repository has no build manifest yet.

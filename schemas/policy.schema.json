@@ -266,6 +266,52 @@
           }
         }
       }
+    },
+    "targetProject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stackResolutionMode",
+        "languagePreference",
+        "containerized",
+        "autoBootstrapEmptyRepo"
+      ],
+      "properties": {
+        "stackResolutionMode": {
+          "type": "string",
+          "enum": ["explicit", "infer_if_empty"]
+        },
+        "primaryLanguage": {
+          "type": "string",
+          "enum": ["rust", "go", "zig", "typescript", "javascript", "python"]
+        },
+        "languagePreference": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 6,
+          "items": {
+            "type": "string",
+            "enum": ["rust", "go", "zig", "typescript", "javascript", "python"]
+          }
+        },
+        "formFactors": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 6,
+          "items": {
+            "type": "string",
+            "enum": ["cli", "tui", "server", "desktop", "library", "web"]
+          }
+        },
+        "containerized": { "type": "boolean" },
+        "basicRequirements": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "type": "string", "minLength": 3, "maxLength": 300 }
+        },
+        "moduleDir": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "autoBootstrapEmptyRepo": { "type": "boolean" }
+      }
     }
   }
 }

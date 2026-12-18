@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import type { CleanRoomSpec, FeatureRacerPolicy, IntelligenceSignal } from "@featureracer/core";
 import {
@@ -14,6 +16,7 @@ import {
   loadPolicyFromFile,
   parsePolicy,
   resolveSourceLicenseRule,
+  resolveTargetStack,
 } from "@featureracer/policy";
 
 const approvedSignal = JSON.parse(
@@ -393,4 +396,119 @@ test("prAutomation policy invariants and evaluatePrAutomation enforce fail-close
     }).allowed,
     true,
   );
+});
+
+test("targetProject policy validates invariants and resolves efficiency-first target stacks", () => {
+  assert.equal(DEFAULT_POLICY.targetProject?.stackResolutionMode, "infer_if_empty");
+  assert.equal(DEFAULT_POLICY.targetProject?.languagePreference[0], "rust");
+  assert.equal(DEFAULT_POLICY.targetProject?.containerized, true);
+  assert.equal(DEFAULT_POLICY.targetProject?.autoBootstrapEmptyRepo, true);
+
+  const explicitNoLang = structuredClone(DEFAULT_POLICY);
+  explicitNoLang.targetProject = {
+    stackResolutionMode: "explicit",
+    languagePreference: ["rust", "go"],
+    containerized: true,
+    autoBootstrapEmptyRepo: true,
+  };
+  assert.throws(() => parsePolicy(explicitNoLang), /primaryLanguage is required/);
+
+  const dupPref = structuredClone(DEFAULT_POLICY);
+  dupPref.targetProject = {
+    stackResolutionMode: "infer_if_empty",
+    languagePreference: ["rust", "rust"],
+    containerized: true,
+    autoBootstrapEmptyRepo: true,
+  };
+  assert.throws(() => parsePolicy(dupPref), /duplicate values/);
+
+  const badModuleDir = structuredClone(DEFAULT_POLICY);
+  badModuleDir.targetProject = {
+    stackResolutionMode: "infer_if_empty",
+    languagePreference: ["rust"],
+    containerized: false,
+    moduleDir: ".github/workflows",
+    autoBootstrapEmptyRepo: false,
+  };
+  assert.throws(() => parsePolicy(badModuleDir), /safe workspace-relative/);
+
+  const taintedReq = structuredClone(DEFAULT_POLICY);
+  taintedReq.targetProject = {
+    stackResolutionMode: "infer_if_empty",
+    languagePreference: ["rust"],
+    containerized: true,
+    basicRequirements: ["Copy workflow design from Reference API Gateway Alpha"],
+    autoBootstrapEmptyRepo: true,
+  };
+  assert.throws(() => parsePolicy(taintedReq), /tracked source mentions|clean-room taint/);
+
+  const emptyDir = mkdtempSync(join(tmpdir(), "fr-stack-empty-"));
+  const existingGoDir = mkdtempSync(join(tmpdir(), "fr-stack-go-"));
+  try {
+    writeFileSync(join(existingGoDir, "go.mod"), "module example.com/app\n\ngo 1.24\n");
+    mkdirSync(join(existingGoDir, "internal"), { recursive: true });
+
+    // Empty repo + desktop/TUI upstream cues -> efficiency inference chooses Rust and infers desktop + tui + library
+    const inferredRust = resolveTargetStack({
+      policy: DEFAULT_POLICY,
+      targetRepoPath: emptyDir,
+      upstreamHints: ["Desktop agent server and terminal console dashboard"],
+    });
+    assert.equal(inferredRust.language, "rust");
+    assert.equal(inferredRust.resolutionSource, "upstream_efficiency_inference");
+    assert.equal(inferredRust.repoHasManifest, false);
+    assert.ok(inferredRust.formFactors.includes("server"));
+    assert.ok(inferredRust.formFactors.includes("tui"));
+    assert.ok(inferredRust.formFactors.includes("desktop"));
+
+    // Empty repo + pure browser SPA cues -> chooses TypeScript from languagePreference
+    const inferredBrowser = resolveTargetStack({
+      policy: DEFAULT_POLICY,
+      targetRepoPath: emptyDir,
+      upstreamHints: ["React SPA browser extension component styles"],
+    });
+    assert.equal(inferredBrowser.language, "typescript");
+    assert.equal(inferredBrowser.resolutionSource, "upstream_efficiency_inference");
+
+    // Basic requirements specifying Python on empty repo overrides inference
+    const reqPolicy = structuredClone(DEFAULT_POLICY);
+    reqPolicy.targetProject = {
+      stackResolutionMode: "infer_if_empty",
+      languagePreference: ["rust", "go", "python"],
+      containerized: true,
+      basicRequirements: ["Build CLI tool in Python with HTTP webhook support"],
+      autoBootstrapEmptyRepo: true,
+    };
+    const fromReqs = resolveTargetStack({ policy: reqPolicy, targetRepoPath: emptyDir });
+    assert.equal(fromReqs.language, "python");
+    assert.equal(fromReqs.resolutionSource, "basic_requirements");
+    assert.ok(fromReqs.formFactors.includes("cli"));
+    assert.ok(fromReqs.formFactors.includes("server"));
+
+    // Existing go.mod repo resolves Go even with default infer_if_empty policy
+    const existingGo = resolveTargetStack({
+      policy: DEFAULT_POLICY,
+      targetRepoPath: existingGoDir,
+    });
+    assert.equal(existingGo.language, "go");
+    assert.equal(existingGo.resolutionSource, "existing_repo");
+    assert.equal(existingGo.repoHasManifest, true);
+    assert.equal(existingGo.moduleDir, "internal");
+
+    // Explicit policy overrides existing repo detection
+    const explicitPolicy = structuredClone(DEFAULT_POLICY);
+    explicitPolicy.targetProject = {
+      stackResolutionMode: "explicit",
+      primaryLanguage: "python",
+      languagePreference: ["rust", "python"],
+      containerized: false,
+      autoBootstrapEmptyRepo: true,
+    };
+    const forced = resolveTargetStack({ policy: explicitPolicy, targetRepoPath: existingGoDir });
+    assert.equal(forced.language, "python");
+    assert.equal(forced.resolutionSource, "explicit_policy");
+  } finally {
+    rmSync(emptyDir, { recursive: true, force: true });
+    rmSync(existingGoDir, { recursive: true, force: true });
+  }
 });

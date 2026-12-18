@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { type AgentResult, isProtectedPath, sanitizeForDisplay } from "@featureracer/core";
+import { resolveTargetStack } from "@featureracer/policy";
 import {
   type AgentExecutionRequest,
   type CodingAgentAdapter,
@@ -164,6 +165,10 @@ export class OpenAICompatibleAdapter implements CodingAgentAdapter {
     const start = Date.now();
     const prompt = loadAgentPrompt("feature-engineer.md");
     const workspace = collectWorkspaceContext(request.workspacePath);
+    const targetStack = resolveTargetStack({
+      policy: request.policy,
+      targetRepoPath: request.workspacePath,
+    });
     const response = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
@@ -180,6 +185,7 @@ export class OpenAICompatibleAdapter implements CodingAgentAdapter {
             role: "user",
             content: JSON.stringify({
               spec: request.handoff.spec,
+              targetStack,
               workspace,
               ...(request.repairContext ? { repairContext: request.repairContext } : {}),
             }),

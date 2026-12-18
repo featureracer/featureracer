@@ -767,3 +767,73 @@ test("model profiles, multi-turn LLM self-repair within budget, and Rust module 
     rmSync(repairRepo, { recursive: true, force: true });
   }
 });
+
+test("SyntheticCodingAgent bootstraps empty repository as Rust workspace from targetProject defaults", async () => {
+  const keys = generateSigningKeyPair();
+  const bootstrapDir = mkdtempSync(join(tmpdir(), "fr-rust-bootstrap-"));
+  const cargoTargetDir = join(tmpdir(), "featureracer-rust-test-target");
+  try {
+    const bootPolicy = structuredClone(DEFAULT_POLICY);
+    bootPolicy.targetProject = {
+      stackResolutionMode: "infer_if_empty",
+      languagePreference: ["rust", "go", "typescript", "javascript", "python"],
+      formFactors: ["library", "server", "tui"],
+      containerized: true,
+      autoBootstrapEmptyRepo: true,
+    };
+    const bootSignal: IntelligenceSignal = {
+      schemaVersion: "1.0.0",
+      intelId: "intel-bootstrap-workspace-1234abcd",
+      sourceKind: "public_docs",
+      sourceLabel: "public-release-notes",
+      collectedAt: "2026-12-18T12:00:00.000Z",
+      title: "Bootstrap clean rust workspace architecture",
+      problemStatement:
+        "Initialize an empty repository with a self-hostable rust workspace and terminal dashboard.",
+      desiredCapabilities: [
+        "Scaffold clean rust workspace targeting library, server, tui",
+        "Include container build configuration",
+      ],
+      targetModuleHint: "Cargo.toml",
+    };
+    const bootSpec = draftCleanRoomSpec(bootSignal, bootPolicy);
+    const bootHandoff = signHandoff({
+      spec: bootSpec,
+      approval: {
+        actor: "maintainer",
+        actorType: "User",
+        approvedAt: "2026-12-18T12:00:00.000Z",
+      },
+      policy: bootPolicy,
+      privateKeyPem: keys.privateKeyPem,
+    });
+    const bootAgentRes = await new SyntheticCodingAgent().execute({
+      runId: "run-rust-bootstrap",
+      handoff: bootHandoff,
+      workspacePath: bootstrapDir,
+      policy: bootPolicy,
+      timeoutMs: 5000,
+    });
+    assert.ok(bootAgentRes.changedFiles.length <= 9);
+    assert.ok(bootAgentRes.changedFiles.includes("Cargo.toml"));
+    assert.ok(bootAgentRes.changedFiles.includes("crates/app-core/src/lib.rs"));
+    assert.ok(bootAgentRes.changedFiles.includes("crates/app-server/src/main.rs"));
+    assert.ok(bootAgentRes.changedFiles.includes("crates/app-tui/src/main.rs"));
+    assert.ok(bootAgentRes.changedFiles.includes("Dockerfile"));
+
+    execFileSync("cargo", ["test", "--workspace"], {
+      cwd: bootstrapDir,
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        TMPDIR: process.env.TMPDIR,
+        CARGO_HOME: process.env.CARGO_HOME,
+        RUSTUP_HOME: process.env.RUSTUP_HOME,
+        CARGO_TARGET_DIR: cargoTargetDir,
+      },
+    });
+  } finally {
+    rmSync(bootstrapDir, { recursive: true, force: true });
+  }
+});

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { type AgentResult, isProtectedPath } from "@featureracer/core";
+import { type ResolvedTargetStack, resolveTargetStack } from "@featureracer/policy";
 import {
   type AgentExecutionRequest,
   type CodingAgentAdapter,
@@ -1101,6 +1102,194 @@ function renderRustModule(spec: {
   ].join("\n");
 }
 
+function scaffoldRustWorkspaceFiles(
+  stack: ResolvedTargetStack,
+): Array<{ path: string; content: string }> {
+  const includeServer = stack.formFactors.includes("server");
+  const includeTui = stack.formFactors.includes("tui");
+  const members = [
+    "crates/app-core",
+    ...(includeServer ? ["crates/app-server"] : []),
+    ...(includeTui ? ["crates/app-tui"] : []),
+  ];
+
+  const files: Array<{ path: string; content: string }> = [
+    {
+      path: "Cargo.toml",
+      content: [
+        "[workspace]",
+        "members = [",
+        ...members.map((m) => `  "${m}",`),
+        "]",
+        'resolver = "2"',
+        "",
+        "[workspace.package]",
+        'version = "0.1.0"',
+        'edition = "2021"',
+        "",
+      ].join("\n"),
+    },
+    {
+      path: "crates/app-core/Cargo.toml",
+      content: [
+        "[package]",
+        'name = "app-core"',
+        "version.workspace = true",
+        "edition.workspace = true",
+        "",
+      ].join("\n"),
+    },
+    {
+      path: "crates/app-core/src/runtime.rs",
+      content: [
+        "#[derive(Debug, Clone, PartialEq, Eq)]",
+        "pub struct RuntimeStatus {",
+        "    pub version: &'static str,",
+        "    pub status: &'static str,",
+        "}",
+        "",
+        "pub fn runtime_status() -> RuntimeStatus {",
+        "    RuntimeStatus {",
+        '        version: env!("CARGO_PKG_VERSION"),',
+        '        status: "ok",',
+        "    }",
+        "}",
+        "",
+        "#[cfg(test)]",
+        "mod tests {",
+        "    use super::*;",
+        "",
+        "    #[test]",
+        "    fn runtime_status_is_ok() {",
+        "        let s = runtime_status();",
+        '        assert_eq!(s.status, "ok");',
+        "        assert!(!s.version.is_empty());",
+        "    }",
+        "}",
+        "",
+      ].join("\n"),
+    },
+    {
+      path: "crates/app-core/src/lib.rs",
+      content: "pub mod runtime;\n\npub use runtime::{runtime_status, RuntimeStatus};\n",
+    },
+  ];
+
+  if (includeServer) {
+    files.push(
+      {
+        path: "crates/app-server/Cargo.toml",
+        content: [
+          "[package]",
+          'name = "app-server"',
+          "version.workspace = true",
+          "edition.workspace = true",
+          "",
+          "[dependencies]",
+          'app-core = { path = "../app-core" }',
+          "",
+        ].join("\n"),
+      },
+      {
+        path: "crates/app-server/src/main.rs",
+        content: [
+          "use app_core::runtime_status;",
+          "",
+          "pub fn health_payload() -> String {",
+          "    let info = runtime_status();",
+          '    format!("{{\\"status\\":\\"{}\\",\\"version\\":\\"{}\\"}}", info.status, info.version)',
+          "}",
+          "",
+          "fn main() {",
+          '    println!("{}", health_payload());',
+          "}",
+          "",
+          "#[cfg(test)]",
+          "mod tests {",
+          "    use super::*;",
+          "",
+          "    #[test]",
+          "    fn health_payload_contains_ok() {",
+          '        assert!(health_payload().contains("\\"status\\":\\"ok\\""));',
+          "    }",
+          "}",
+          "",
+        ].join("\n"),
+      },
+    );
+  }
+
+  if (includeTui) {
+    files.push(
+      {
+        path: "crates/app-tui/Cargo.toml",
+        content: [
+          "[package]",
+          'name = "app-tui"',
+          "version.workspace = true",
+          "edition.workspace = true",
+          "",
+          "[dependencies]",
+          'app-core = { path = "../app-core" }',
+          "",
+        ].join("\n"),
+      },
+      {
+        path: "crates/app-tui/src/main.rs",
+        content: [
+          "use app_core::runtime_status;",
+          "",
+          "pub fn render_status() -> String {",
+          "    let info = runtime_status();",
+          '    format!("Workspace v{} [{}]", info.version, info.status)',
+          "}",
+          "",
+          "fn main() {",
+          '    println!("{}", render_status());',
+          "}",
+          "",
+          "#[cfg(test)]",
+          "mod tests {",
+          "    use super::*;",
+          "",
+          "    #[test]",
+          "    fn renders_workspace_banner() {",
+          '        assert!(render_status().contains("[ok]"));',
+          "    }",
+          "}",
+          "",
+        ].join("\n"),
+      },
+    );
+  }
+
+  if (stack.containerized) {
+    const serverCopy = includeServer
+      ? "COPY --from=builder /app/target/release/app-server /usr/local/bin/app-server\n"
+      : "";
+    const tuiCopy = includeTui
+      ? "COPY --from=builder /app/target/release/app-tui /usr/local/bin/app-tui\n"
+      : "";
+    const defaultCmd = includeServer ? '["app-server"]' : '["app-tui"]';
+    files.push({
+      path: "Dockerfile",
+      content: [
+        "FROM rust:1-bookworm AS builder",
+        "WORKDIR /app",
+        "COPY Cargo.toml ./",
+        "COPY crates crates",
+        "RUN cargo build --release --workspace",
+        "",
+        "FROM debian:bookworm-slim AS runtime",
+        `${serverCopy}${tuiCopy}CMD ${defaultCmd}`,
+        "",
+      ].join("\n"),
+    });
+  }
+
+  return files;
+}
+
 export class SyntheticCodingAgent implements CodingAgentAdapter {
   readonly provider = "synthetic" as const;
   readonly model = "synthetic-clean-room-v1";
@@ -1145,6 +1334,21 @@ export class SyntheticCodingAgent implements CodingAgentAdapter {
       mkdirSync(dirname(testAbs), { recursive: true });
       writeFileSync(testAbs, template.testSource, "utf8");
       changedFiles.push(template.testPath);
+    } else if (
+      spec.targetModule === "Cargo.toml" &&
+      !existsSync(join(request.workspacePath, "Cargo.toml"))
+    ) {
+      const stack = resolveTargetStack({
+        policy: request.policy,
+        targetRepoPath: request.workspacePath,
+      });
+      const scaffoldFiles = scaffoldRustWorkspaceFiles(stack);
+      for (const file of scaffoldFiles) {
+        const targetAbs = safeWorkspaceTarget(request.workspacePath, file.path);
+        mkdirSync(dirname(targetAbs), { recursive: true });
+        writeFileSync(targetAbs, file.content, "utf8");
+        changedFiles.push(file.path);
+      }
     } else if (spec.targetModule.endsWith(".rs")) {
       const targetRel = spec.targetModule;
       const targetAbs = safeWorkspaceTarget(request.workspacePath, targetRel);
