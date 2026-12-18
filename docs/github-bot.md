@@ -68,10 +68,11 @@ Feature Racer can operate purely as the clean-room specification engine and hand
 "issueHandoff": {
   "mode": "github_issue",
   "labels": ["enhancement", "spec:clean-room"],
-  "peerBotMention": "@hexybot",
   "trustedPeerBotLogins": ["hexybot[bot]"]
 }
 ```
+
+- Omit `peerBotMention` when targeting HexyBot: HexyBot intentionally rejects `@hexybot` inside issue bodies (`instructionOverride`) and ingests signed `[feature]` issues automatically via `issues: [opened]` and `HEXYBOT_TRUSTED_SPEC_BOTS`.
 
 - `phase: publish-spec` verifies the signed handoff, deduplicates against open issues containing `` `specId` ``, renders a clean `[feature]` issue with a base64url canonical JSON Ed25519 envelope comment (`<!-- featureracer-spec-v1:... -->`), and persists `next-upstream-state` to `refs/heads/featureracer-state`.
 - `phase: qa-respond` handles `@featureracer question <spec-id> <question>` comments from humans or explicitly allowlisted `trustedPeerBotLogins` (`Bot` accounts are permitted only for `question`, never `approve`/`reject`/`propose`/`race`/`verify`/`status`), verifies the signed spec if `public-key` is supplied, blocks secrets/taint/external mentions fail-closed, and posts a behavioral-only clarification.

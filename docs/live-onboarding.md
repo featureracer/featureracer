@@ -99,7 +99,6 @@ Keep `trackedSources` outside the target repository by storing the policy in sec
     "issueHandoff": {
       "mode": "github_issue",
       "labels": ["enhancement", "spec:clean-room"],
-      "peerBotMention": "@hexybot",
       "trustedPeerBotLogins": ["hexybot[bot]", "github-actions[bot]"]
     },
     "prAutomation": {
@@ -162,7 +161,7 @@ Keep top-level `permissions: {}` so only `publish` / `publish-spec` / `qa` / `re
    gh workflow run featureracer.yml --repo OWNER/REPO -f mode=full -f monitor=true -f handoff-mode=github_issue
    ```
 
-   Feature Racer runs `intake -> sign -> publish-spec`, opens a clean `[feature]` issue with a base64url canonical JSON Ed25519 envelope (`<!-- featureracer-spec-v1:... -->`), and updates `refs/heads/featureracer-state`.
+   Feature Racer runs `intake -> sign -> publish-spec`, opens a clean `[feature]` issue with a base64url canonical JSON Ed25519 envelope (`<!-- featureracer-spec-v1:... -->`), and updates `refs/heads/featureracer-state`. Leave `peerBotMention` omitted when targeting HexyBot: HexyBot intentionally rejects `@hexybot` mentions inside issue bodies (`instructionOverride`) and ingests signed `[feature]` issues via `issues: [opened]` plus `HEXYBOT_TRUSTED_SPEC_BOTS`.
 4. Peer bots or maintainers can ask behavioral clarifications via issue comments:
 
    ```text
