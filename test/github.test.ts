@@ -690,9 +690,9 @@ test("autonomous PR review resolves barrel conflicts, runs tests, falls back cle
 
   try {
     mkdirSync(bareRemote, { recursive: true });
-    execFileSync("git", ["init", "--bare", bareRemote], { env: gitEnv });
+    execFileSync("git", ["init", "--bare", "-b", "main", bareRemote], { env: gitEnv });
     execFileSync("git", ["clone", bareRemote, seedRepo], { env: gitEnv });
-    execFileSync("git", ["checkout", "-b", "main"], { cwd: seedRepo, env: gitEnv });
+    execFileSync("git", ["checkout", "-B", "main"], { cwd: seedRepo, env: gitEnv });
     mkdirSync(join(seedRepo, "src"), { recursive: true });
     mkdirSync(join(seedRepo, "test"), { recursive: true });
     writeFileSync(join(seedRepo, "package.json"), '{"type":"module"}\n', "utf8");
@@ -713,7 +713,7 @@ test("autonomous PR review resolves barrel conflicts, runs tests, falls back cle
 
     // Feature branch created off initial main
     const headBranch = "featureracer/race-beta-1";
-    execFileSync("git", ["clone", bareRemote, prClone], { env: gitEnv });
+    execFileSync("git", ["clone", "-b", "main", bareRemote, prClone], { env: gitEnv });
     execFileSync("git", ["checkout", "-b", headBranch], { cwd: prClone, env: gitEnv });
     writeFileSync(
       join(prClone, "src/index.js"),

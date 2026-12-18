@@ -429,7 +429,7 @@ export class RestGitHubTransport implements GitHubTransport {
     this.assertPrAutomationAuthorized(
       req.repository,
       req.event === "APPROVE" ? "approve" : "review",
-      req.event === "REQUEST_CHANGES" ? false : true,
+      req.event !== "REQUEST_CHANGES",
     );
     const bearer = this.reviewerToken ?? this.token;
     const body = sanitizeForDisplay(req.body).slice(0, this.policy.github.maxCommentBytes);
