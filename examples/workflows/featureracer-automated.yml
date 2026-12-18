@@ -4,8 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Pipeline mode (full to build + review Draft PRs, or review to review/fix/merge open PRs)
+        description: Pipeline mode (full to run intake/handoff, or review to review/fix/merge open PRs)
         default: full
+      handoff-mode:
+        description: Handoff mode (github_issue to publish signed clean-room spec issues, or builtin to synthesize/publish/review PRs)
+        default: github_issue
       pr-number:
         description: Optional PR number when mode=review
         required: false
@@ -25,10 +28,10 @@ on:
         description: Optional IntelligenceSignal JSON (or array) for intake
         required: false
       provider:
-        description: Coding agent provider (synthetic, openai-compatible, or anthropic)
-        default: synthetic
+        description: Coding agent provider (auto, synthetic, openai-compatible, or anthropic)
+        default: auto
       monitor:
-        description: Poll public release notes when features.liveCompetitorMonitoring is enabled
+        description: Poll public release notes and docs when features.liveCompetitorMonitoring is enabled
         default: "false"
   schedule:
     - cron: "0 6 * * *"
@@ -88,10 +91,47 @@ jobs:
           packet: ${{ needs.intake.outputs.packet }}
           signing-key: ${{ secrets.FEATURERACER_SIGNING_PRIVATE_KEY }}
 
+  publish-spec:
+    needs: [intake, sign]
+    # Scheduled runs default to github_issue; switch condition if scheduling builtin mode.
+    if: >-
+      (github.event_name != 'workflow_dispatch' ||
+      (inputs.mode != 'review' && inputs.handoff-mode != 'builtin')) &&
+      needs.sign.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    concurrency:
+      group: featureracer-automated-publish-spec
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      issue_number: ${{ steps.publish_spec.outputs.issue_number }}
+      issue_url: ${{ steps.publish_spec.outputs.issue_url }}
+      spec_id: ${{ steps.publish_spec.outputs.spec_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: publish_spec
+        uses: ./
+        with:
+          phase: publish-spec
+          policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}
+          packet: ${{ needs.sign.outputs.packet }}
+          public-key: ${{ vars.FEATURERACER_SIGNING_PUBLIC_KEY }}
+          next-upstream-state: ${{ needs.intake.outputs.next_upstream_state }}
+          app-id: ${{ vars.FEATURERACER_APP_ID }}
+          app-private-key: ${{ secrets.FEATURERACER_APP_PRIVATE_KEY }}
+          github-token: ${{ github.token }}
+
   engineer:
     needs: sign
+    if: github.event_name == 'workflow_dispatch' && inputs.handoff-mode == 'builtin' && needs.sign.result == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -105,16 +145,20 @@ jobs:
         uses: ./
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_BASE_URL: ${{ vars.ANTHROPIC_BASE_URL }}
+          ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
         with:
           phase: engineer
           policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}
-          provider: ${{ inputs.provider || 'synthetic' }}
+          provider: ${{ inputs.provider || 'auto' }}
           packet: ${{ needs.sign.outputs.packet }}
           public-key: ${{ vars.FEATURERACER_SIGNING_PUBLIC_KEY }}
 
   publish:
-    needs: engineer
+    needs: [intake, engineer]
     runs-on: ubuntu-latest
     timeout-minutes: 3
     concurrency:
@@ -151,7 +195,7 @@ jobs:
       ((github.event_name == 'workflow_dispatch' && inputs.mode == 'review') ||
       needs.publish.result == 'success')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     concurrency:
       group: featureracer-automated-review
       cancel-in-progress: false

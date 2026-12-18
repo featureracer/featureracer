@@ -54,6 +54,9 @@ Policies are validated against `schemas/policy.schema.json` by `parsePolicy` in 
 - `maxDiffBytes`: Maximum combined patch/added-file bytes (`1024..524288`).
 - `forbiddenPathPrefixes`: Path prefixes blocked even if not secret paths (for example `.github/`, `secrets/`).
 - `requiredChecks`: Array of argv arrays executed via `execFile` without a shell (default `[["node", "--test"]]`).
+- `e2eChecks`: Optional array of argv arrays executed after `requiredChecks` for end-to-end verification (for example `[["node", "--test", "apps/mobile/test/mobile-e2e.test.ts"]]`).
+- `requireTestsInPatch`: When `true`, rejects candidate patches that do not add or update tests.
+- `forbidPlaceholders`: When `true`, rejects stub/placeholder markers (such as `todo!()`, `unimplemented!()`, or placeholder comments) in added lines.
 - `checkTimeoutMs`: Per-check timeout (`1000..300000`).
 
 ### `github`
@@ -61,4 +64,22 @@ Policies are validated against `schemas/policy.schema.json` by `parsePolicy` in 
 - `allowedRepos`: Explicit `owner/repo` slugs permitted for bot actions and PR publication.
 - `draftPrOnly`: When `true`, non-draft PR creation is denied.
 - `botMention`: Mention prefix (default `@featureracer`; also accepts `/featureracer`).
-- `maxCommentBytes`: Maximum rendered Markdown comment or PR body size (`256..65536`).
+- `maxCommentBytes`: Maximum rendered Markdown comment, spec issue, or PR body size (`256..65536`).
+- `prAutomation`: Optional autonomous PR lifecycle settings (`autoReview`, `autoFix`, `autoApprove`, `autoMerge`, `mergeMethod`: `"squash" | "merge" | "rebase"`, `maxFixAttempts`: `1..5`). `autoApprove` and `autoMerge` are rejected when `approvals.mode === "approval_required"`.
+- `issueHandoff`: Optional bot-to-bot clean-room spec issue handoff configuration:
+  - `mode`: `"builtin"` or `"github_issue"`.
+  - `labels`: Optional issue labels (`1..10` entries; defaults to `["enhancement", "spec:clean-room"]`).
+  - `peerBotMention`: Optional mention added to published spec issues (must start with `@`).
+  - `trustedPeerBotLogins`: Optional explicit allowlist of GitHub `Bot` logins permitted to invoke `@featureracer question <spec-id> <question>` (no `*` wildcards; bots are never allowed to invoke `approve`, `reject`, `propose`, `race`, `verify`, or `status`).
+
+### `targetProject`
+
+- `stackResolutionMode`: `"explicit"` (requires `primaryLanguage`) or `"infer_if_empty"` (inspects repo manifests, then `basicRequirements`, then upstream behavioral cues).
+- `primaryLanguage`: Optional explicit language (`"rust" | "go" | "zig" | "typescript" | "javascript" | "python"`).
+- `languagePreference`: Unique efficiency-first ordered preference array (`["rust", "go", "typescript", "javascript", "python"]` by default).
+- `formFactors`: Optional unique array drawn from `cli`, `tui`, `server`, `desktop`, `library`, `web`, `mobile`.
+- `mobileFramework`: Optional mobile client framework (`"react_native" | "native_swift_kotlin" | "flutter"`).
+- `containerized`: Whether container packaging is expected (`true` by default).
+- `basicRequirements`: Optional behavioral baseline requirements (secret/taint/downstream-mention scanned).
+- `moduleDir`: Optional safe workspace-relative target directory (cannot overlap protected or `forbiddenPathPrefixes`).
+- `autoBootstrapEmptyRepo`: Automatically emit a clean workspace scaffold before ingesting releases when a repository has no build manifest yet.

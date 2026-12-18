@@ -1,0 +1,34 @@
+name: Feature Racer Clean-Room Q&A Responder
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  qa:
+    if: >-
+      github.run_attempt == '1' &&
+      !github.event.issue.pull_request &&
+      contains(github.event.comment.body, '@featureracer question')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./
+        with:
+          phase: qa-respond
+          policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}
+          issue-number: ${{ github.event.issue.number }}
+          comment-body: ${{ github.event.comment.body }}
+          comment-author: ${{ github.event.comment.user.login }}
+          comment-author-type: ${{ github.event.comment.user.type }}
+          spec-issue-body: ${{ github.event.issue.body }}
+          public-key: ${{ vars.FEATURERACER_SIGNING_PUBLIC_KEY }}
+          github-token: ${{ github.token }}
