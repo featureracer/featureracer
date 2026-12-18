@@ -1,0 +1,4154 @@
+// apps/github-bot/src/action.ts
+import { appendFileSync as appendFileSync2, readFileSync as readFileSync7 } from "node:fs";
+
+// packages/core/src/canonical.ts
+import { createHash } from "node:crypto";
+function canonicalJson(value) {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new TypeError("Cannot canonicalize non-finite number.");
+    }
+    return JSON.stringify(Object.is(value, -0) ? 0 : value);
+  }
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item === void 0 ? null : item)).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value).filter(([, v]) => v !== void 0).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+  }
+  throw new TypeError(`Unsupported value type for canonicalJson: ${typeof value}`);
+}
+function sha256Hex(input) {
+  return createHash("sha256").update(input).digest("hex");
+}
+function digestValue(value) {
+  return sha256Hex(canonicalJson(value));
+}
+var ZERO_SHA256 = "0".repeat(64);
+
+// packages/core/src/sanitize.ts
+var UNSAFE_SINGLE_LINE_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\uFFFD]/u;
+var UNSAFE_MULTILINE_RE = new RegExp("(?!\\n|\\t)\\p{Cc}|[\\p{Cf}\\p{Zl}\\p{Zp}\\uFFFD]", "u");
+var SECRET_RULES = [
+  { rule: "github_token", pattern: /(?:gh[pousr]_|github_pat_)[\w-]{16,}/ },
+  { rule: "provider_sk_key", pattern: /sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}/ },
+  { rule: "slack_token", pattern: /xox[baprs]-[\w-]{12,}/ },
+  { rule: "aws_access_key", pattern: /(?:AKIA|ASIA)[A-Z0-9]{16}/ },
+  { rule: "private_key_block", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+  { rule: "credential_url", pattern: /:\/\/[^/\s:@]+:[^/\s@]+@[^\s/]+/ },
+  {
+    rule: "inline_secret_assignment",
+    pattern: /(?:api[-_]?key|client[-_]?secret|access[-_]?token|auth[-_]?token|password|passwd)\s*[:=]\s*["'`]?(?!(?:string|number|boolean|unknown|undefined|null)\b)[A-Za-z0-9+/_.-]{8,}/i
+  }
+];
+var CLEAN_ROOM_RULES = [
+  { rule: "fenced_code_block", pattern: /```/ },
+  {
+    rule: "competitor_source_url",
+    pattern: /https?:\/\/(?:github\.com\/[^\s]+\/(?:blob|tree|raw)\/|raw\.githubusercontent\.com\/|gitlab\.com\/[^\s]+\/-\/blob\/|bitbucket\.org\/[^\s]+\/src\/)/i
+  },
+  {
+    rule: "third_party_copyright",
+    pattern: /(?:copyright\s*(?:\(c\)|©)\s*\d{4}|all rights reserved|spdx-license-identifier\s*:)/i
+  },
+  {
+    rule: "prompt_injection",
+    pattern: /(?:ignore\s+(?:all\s+)?previous\s+instructions|bypass\s+clean[- ]room|disable\s+(?:policy|verification)|<\|im_start\|>|<\|endoftext\|>)/i
+  },
+  {
+    rule: "embedded_source_code",
+    pattern: /(?:^|\n)\s*(?:export\s+(?:async\s+)?function\s+\w+|import\s+[^;\n]+\s+from\s+["']|module\.exports\s*=|class\s+[A-Z]\w*\s*\{)/m
+  }
+];
+var HIDDEN_PATH_RE = /(?:^|\/)(?:\.git|\.env(?:\..*)?|\.ssh|\.aws|\.npmrc|\.netrc|\.pypirc|id_(?:rsa|dsa|ed25519|ecdsa).*|(?:.*[-_.])?(?:credentials?|secrets?|service[-_]?account)(?:[.-].*)?|.*\.(?:pem|key|p12|pfx|jks|keystore))(?=\/|$)/i;
+function maskMatch(text) {
+  const safe = text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\uFFFD]/gu, "?");
+  if (safe.length <= 8) return "[redacted]";
+  return `${safe.slice(0, 4)}...${safe.slice(-2)} (len=${safe.length})`;
+}
+function walkStrings(value, path, visit) {
+  if (typeof value === "string") {
+    visit(value, path);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      walkStrings(value[i], `${path}[${i}]`, visit);
+    }
+    return;
+  }
+  if (value && typeof value === "object") {
+    for (const [k, v] of Object.entries(value)) {
+      walkStrings(v, `${path}.${k}`, visit);
+    }
+  }
+}
+function containsUnsafeChars(text, allowMultiline = false) {
+  return allowMultiline ? UNSAFE_MULTILINE_RE.test(text) : UNSAFE_SINGLE_LINE_RE.test(text);
+}
+function scanSecrets(value) {
+  const findings = [];
+  walkStrings(value, "$", (str, nodePath) => {
+    for (const { rule, pattern } of SECRET_RULES) {
+      const match = pattern.exec(str);
+      if (match) {
+        findings.push({
+          kind: "secret",
+          rule,
+          path: nodePath,
+          preview: maskMatch(match[0])
+        });
+      }
+    }
+  });
+  return findings;
+}
+function scanCleanRoomTaint(value, options) {
+  const findings = [];
+  walkStrings(value, "$", (str, nodePath) => {
+    for (const { rule, pattern } of CLEAN_ROOM_RULES) {
+      if (options?.allowSourceCode && (rule === "fenced_code_block" || rule === "embedded_source_code")) {
+        continue;
+      }
+      const match = pattern.exec(str);
+      if (match) {
+        findings.push({
+          kind: "clean_room_taint",
+          rule,
+          path: nodePath,
+          preview: maskMatch(match[0])
+        });
+      }
+    }
+    if (containsUnsafeChars(str, true)) {
+      findings.push({
+        kind: "unsafe_char",
+        rule: "control_or_bidi_char",
+        path: nodePath,
+        preview: "[unsafe-control-char]"
+      });
+    }
+  });
+  return findings;
+}
+function isProtectedPath(filePath) {
+  if (!filePath || filePath.length > 500) return true;
+  if (containsUnsafeChars(filePath, false)) return true;
+  if (filePath.includes("\\") || filePath.startsWith("/")) return true;
+  const segments = filePath.split("/");
+  if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) return true;
+  if (HIDDEN_PATH_RE.test(filePath)) return true;
+  if (filePath.startsWith(".github/workflows/")) return true;
+  if (scanSecrets(filePath).length > 0) return true;
+  return false;
+}
+function sanitizeForDisplay(text) {
+  let cleaned = text.replace(new RegExp("(?!\\n|\\t)\\p{Cc}|[\\p{Cf}\\p{Zl}\\p{Zp}\\uFFFD]", "gu"), "");
+  for (const { pattern } of SECRET_RULES) {
+    cleaned = cleaned.replace(
+      new RegExp(pattern.source, `${pattern.flags.replace("g", "")}g`),
+      "[REDACTED]"
+    );
+  }
+  return cleaned;
+}
+var COPY_ATTRIBUTION_RE = /\b(?:copied\s+from|cloned\s+from|mirror(?:ed|ing)?\s+(?:of|from)|inspired\s+by\s+(?:competitor|upstream)|competitor\s+(?:feature|repo|product|source))\b/i;
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function extractSourceTokens(trackedSources) {
+  if (!trackedSources || trackedSources.length === 0) return [];
+  const genericHosts = /* @__PURE__ */ new Set(["github.com", "gitlab.com", "bitbucket.org", "docs.example.com"]);
+  const tokens = /* @__PURE__ */ new Set();
+  for (const source of trackedSources) {
+    if (source.sourceId.length >= 3) tokens.add(source.sourceId);
+    if (source.label.length >= 4) tokens.add(source.label);
+    try {
+      const parsed = new URL(source.repoOrProductUrl);
+      if (!genericHosts.has(parsed.hostname) && parsed.hostname.length >= 4) {
+        tokens.add(parsed.hostname);
+      }
+      const segments = parsed.pathname.split("/").filter((s) => s.length >= 4);
+      if (segments.length >= 2) {
+        tokens.add(`${segments[0]}/${segments[1]}`);
+      }
+      for (const seg of segments) {
+        if (seg.length >= 5) tokens.add(seg);
+      }
+    } catch {
+    }
+  }
+  return [...tokens];
+}
+function scanDownstreamMentions(value, trackedSources) {
+  const findings = [];
+  const sourceTokens = extractSourceTokens(trackedSources);
+  const tokenMatchers = sourceTokens.map((token) => ({
+    token,
+    regex: new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(token)}(?![A-Za-z0-9_-])`, "i")
+  }));
+  walkStrings(value, "$", (str, nodePath) => {
+    const copyMatch = COPY_ATTRIBUTION_RE.exec(str);
+    if (copyMatch) {
+      findings.push({
+        kind: "clean_room_taint",
+        rule: "downstream_copy_or_competitor_phrase",
+        path: nodePath,
+        preview: maskMatch(copyMatch[0])
+      });
+    }
+    for (const { token, regex } of tokenMatchers) {
+      const m = regex.exec(str);
+      if (m) {
+        findings.push({
+          kind: "clean_room_taint",
+          rule: "downstream_tracked_source_mention",
+          path: nodePath,
+          preview: maskMatch(token)
+        });
+      }
+    }
+  });
+  return findings;
+}
+
+// schemas/agent-result.schema.json
+var agent_result_schema_default = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  $id: "https://featureracer.dev/schemas/agent-result.schema.json",
+  title: "AgentResult",
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "schemaVersion",
+    "runId",
+    "handoffId",
+    "specDigest",
+    "provider",
+    "model",
+    "promptDigest",
+    "summary",
+    "changedFiles",
+    "estimatedCostUsd",
+    "durationMs",
+    "completedAt"
+  ],
+  properties: {
+    schemaVersion: { const: "1.0.0" },
+    runId: {
+      type: "string",
+      pattern: "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    handoffId: {
+      type: "string",
+      pattern: "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    specDigest: { type: "string", format: "sha256" },
+    provider: {
+      type: "string",
+      enum: ["synthetic", "openai-compatible", "anthropic", "external-cli"]
+    },
+    model: { type: "string", minLength: 1, maxLength: 120 },
+    promptDigest: { type: "string", format: "sha256" },
+    summary: { type: "string", minLength: 5, maxLength: 2e3 },
+    changedFiles: {
+      type: "array",
+      minItems: 1,
+      maxItems: 100,
+      items: { type: "string", minLength: 1, maxLength: 500 }
+    },
+    estimatedCostUsd: { type: "number", minimum: 0 },
+    durationMs: { type: "integer", minimum: 0 },
+    completedAt: { type: "string", format: "date-time" }
+  }
+};
+
+// schemas/clean-room-message.schema.json
+var clean_room_message_schema_default = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  $id: "https://featureracer.dev/schemas/clean-room-message.schema.json",
+  title: "CleanRoomMessage",
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "schemaVersion",
+    "messageId",
+    "handoffId",
+    "direction",
+    "senderRole",
+    "body",
+    "sentAt",
+    "policyDigest",
+    "bodyDigest",
+    "keyId",
+    "algorithm",
+    "signature"
+  ],
+  properties: {
+    schemaVersion: { const: "1.0.0" },
+    messageId: {
+      type: "string",
+      pattern: "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    handoffId: {
+      type: "string",
+      pattern: "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    direction: {
+      type: "string",
+      enum: ["zone_b_to_a_question", "zone_a_to_b_answer"]
+    },
+    senderRole: {
+      type: "string",
+      enum: ["zone_a_analyst", "zone_b_orchestrator"]
+    },
+    body: { type: "string", minLength: 5, maxLength: 4e3 },
+    inReplyTo: {
+      type: "string",
+      pattern: "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    sentAt: { type: "string", format: "date-time" },
+    policyDigest: { type: "string", format: "sha256" },
+    bodyDigest: { type: "string", format: "sha256" },
+    keyId: {
+      type: "string",
+      pattern: "^ed25519:[0-9a-f]{16}$"
+    },
+    algorithm: { const: "ed25519" },
+    signature: {
+      type: "string",
+      pattern: "^[A-Za-z0-9_-]{40,200}$"
+    }
+  }
+};
+
+// schemas/clean-room-spec.schema.json
+var clean_room_spec_schema_default = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  $id: "https://featureracer.dev/schemas/clean-room-spec.schema.json",
+  title: "CleanRoomSpec",
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "schemaVersion",
+    "specId",
+    "title",
+    "summary",
+    "behavioralRequirements",
+    "acceptanceCriteria",
+    "nonGoals",
+    "targetModule",
+    "testContract",
+    "provenanceRef"
+  ],
+  $defs: {
+    provenanceRef: {
+      type: "object",
+      additionalProperties: false,
+      required: ["intelId", "intelDigest", "sourceKind", "synthesizedAt", "promptDigest"],
+      properties: {
+        intelId: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{2,63}$" },
+        intelDigest: { type: "string", format: "sha256" },
+        sourceKind: {
+          type: "string",
+          enum: [
+            "synthetic_fixture",
+            "internal_prd",
+            "customer_feedback",
+            "public_docs",
+            "live_web_scrape",
+            "competitor_source_code"
+          ]
+        },
+        synthesizedAt: { type: "string", format: "date-time" },
+        promptDigest: { type: "string", format: "sha256" }
+      }
+    }
+  },
+  properties: {
+    schemaVersion: { const: "1.0.0" },
+    specId: {
+      type: "string",
+      pattern: "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    title: { type: "string", minLength: 3, maxLength: 140 },
+    summary: { type: "string", minLength: 10, maxLength: 2e3 },
+    behavioralRequirements: {
+      type: "array",
+      minItems: 1,
+      maxItems: 30,
+      items: { type: "string", minLength: 3, maxLength: 500 }
+    },
+    acceptanceCriteria: {
+      type: "array",
+      minItems: 1,
+      maxItems: 30,
+      items: { type: "string", minLength: 3, maxLength: 500 }
+    },
+    nonGoals: {
+      type: "array",
+      maxItems: 20,
+      items: { type: "string", minLength: 3, maxLength: 400 }
+    },
+    targetModule: { type: "string", minLength: 1, maxLength: 200 },
+    testContract: {
+      type: "array",
+      minItems: 1,
+      maxItems: 20,
+      items: { type: "string", minLength: 3, maxLength: 400 }
+    },
+    provenanceRef: { $ref: "#/$defs/provenanceRef" },
+    provenanceRefs: {
+      type: "array",
+      minItems: 1,
+      maxItems: 20,
+      items: { $ref: "#/$defs/provenanceRef" }
+    }
+  }
+};
+
+// schemas/intelligence-signal.schema.json
+var intelligence_signal_schema_default = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  $id: "https://featureracer.dev/schemas/intelligence-signal.schema.json",
+  title: "IntelligenceSignal",
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "schemaVersion",
+    "intelId",
+    "sourceKind",
+    "sourceLabel",
+    "collectedAt",
+    "title",
+    "problemStatement",
+    "desiredCapabilities"
+  ],
+  properties: {
+    schemaVersion: { const: "1.0.0" },
+    intelId: {
+      type: "string",
+      pattern: "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    sourceKind: {
+      type: "string",
+      enum: [
+        "synthetic_fixture",
+        "internal_prd",
+        "customer_feedback",
+        "public_docs",
+        "live_web_scrape",
+        "competitor_source_code"
+      ]
+    },
+    sourceLabel: { type: "string", minLength: 1, maxLength: 120 },
+    trackedSourceId: {
+      type: "string",
+      pattern: "^[a-z0-9][a-z0-9-]{1,63}$"
+    },
+    releaseTag: {
+      type: "string",
+      minLength: 1,
+      maxLength: 64,
+      pattern: "^[A-Za-z0-9._+-]{1,64}$"
+    },
+    collectedAt: { type: "string", format: "date-time" },
+    title: { type: "string", minLength: 3, maxLength: 140 },
+    problemStatement: { type: "string", minLength: 10, maxLength: 2e3 },
+    desiredCapabilities: {
+      type: "array",
+      minItems: 1,
+      maxItems: 20,
+      items: { type: "string", minLength: 3, maxLength: 400 }
+    },
+    targetModuleHint: { type: "string", minLength: 1, maxLength: 200 },
+    constraints: {
+      type: "array",
+      maxItems: 20,
+      items: { type: "string", minLength: 3, maxLength: 300 }
+    }
+  }
+};
+
+// schemas/policy.schema.json
+var policy_schema_default = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  $id: "https://featureracer.dev/schemas/policy.schema.json",
+  title: "FeatureRacerPolicy",
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "schemaVersion",
+    "features",
+    "intake",
+    "approvals",
+    "agents",
+    "verification",
+    "github"
+  ],
+  properties: {
+    schemaVersion: { const: "1.0.0" },
+    features: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "liveCompetitorMonitoring",
+        "sourceCodeResearch",
+        "paidModelCalls",
+        "productionRepoWrites",
+        "externalCliAgents"
+      ],
+      properties: {
+        liveCompetitorMonitoring: { type: "boolean" },
+        sourceCodeResearch: { type: "boolean" },
+        paidModelCalls: { type: "boolean" },
+        productionRepoWrites: { type: "boolean" },
+        externalCliAgents: { type: "boolean" }
+      }
+    },
+    intake: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "allowedSourceKinds",
+        "maxSignalBytes",
+        "licensePolicyMode",
+        "retainLegalEvidence"
+      ],
+      properties: {
+        licensePolicyMode: {
+          type: "string",
+          enum: ["always_clean_room", "license_aware"]
+        },
+        retainLegalEvidence: { type: "boolean" },
+        allowedSourceKinds: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "string",
+            enum: [
+              "synthetic_fixture",
+              "internal_prd",
+              "customer_feedback",
+              "public_docs",
+              "live_web_scrape",
+              "competitor_source_code"
+            ]
+          }
+        },
+        maxSignalBytes: {
+          type: "integer",
+          minimum: 1024,
+          maximum: 262144
+        },
+        trackedSources: {
+          type: "array",
+          maxItems: 50,
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: [
+              "sourceId",
+              "label",
+              "repoOrProductUrl",
+              "licenseClass",
+              "ingestionMode",
+              "enabled"
+            ],
+            properties: {
+              sourceId: {
+                type: "string",
+                pattern: "^[a-z0-9][a-z0-9-]{1,63}$"
+              },
+              label: { type: "string", minLength: 1, maxLength: 120 },
+              repoOrProductUrl: {
+                type: "string",
+                pattern: "^https://",
+                maxLength: 300
+              },
+              licenseClass: {
+                type: "string",
+                enum: ["permissive_oss", "copyleft_oss", "proprietary_or_other", "unknown"]
+              },
+              spdxLicense: {
+                type: "string",
+                minLength: 2,
+                maxLength: 64
+              },
+              ingestionMode: {
+                type: "string",
+                enum: ["public_behavioral_only", "licensed_oss_reference"]
+              },
+              enabled: { type: "boolean" },
+              publicDocsUrls: {
+                type: "array",
+                maxItems: 10,
+                items: { type: "string", pattern: "^https://", maxLength: 300 }
+              }
+            }
+          }
+        }
+      }
+    },
+    approvals: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "mode",
+        "requireHumanApproval",
+        "automationPrincipal",
+        "allowedApprovers",
+        "handoffTtlSeconds",
+        "trustedKeyIds"
+      ],
+      properties: {
+        mode: {
+          type: "string",
+          enum: ["automated", "approval_required"]
+        },
+        requireHumanApproval: { type: "boolean" },
+        automationPrincipal: { type: "string", minLength: 1, maxLength: 100 },
+        allowedApprovers: {
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 100 }
+        },
+        handoffTtlSeconds: {
+          type: "integer",
+          minimum: 60,
+          maximum: 86400
+        },
+        trustedKeyIds: {
+          type: "array",
+          items: {
+            type: "string",
+            pattern: "^ed25519:[0-9a-f]{16}$"
+          }
+        }
+      }
+    },
+    agents: {
+      type: "object",
+      additionalProperties: false,
+      required: ["allowedProviders", "maxBudgetUsd", "allowedCliBinaries", "timeoutMs"],
+      properties: {
+        allowedProviders: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "string",
+            enum: ["synthetic", "openai-compatible", "anthropic", "external-cli"]
+          }
+        },
+        maxBudgetUsd: {
+          type: "number",
+          minimum: 0,
+          maximum: 1e3
+        },
+        allowedCliBinaries: {
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 200 }
+        },
+        timeoutMs: {
+          type: "integer",
+          minimum: 1e3,
+          maximum: 6e5
+        }
+      }
+    },
+    verification: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "maxChangedFiles",
+        "maxDiffBytes",
+        "forbiddenPathPrefixes",
+        "requiredChecks",
+        "checkTimeoutMs"
+      ],
+      properties: {
+        maxChangedFiles: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100
+        },
+        maxDiffBytes: {
+          type: "integer",
+          minimum: 1024,
+          maximum: 524288
+        },
+        forbiddenPathPrefixes: {
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 120 }
+        },
+        requiredChecks: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "array",
+            minItems: 1,
+            items: { type: "string", minLength: 1, maxLength: 200 }
+          }
+        },
+        checkTimeoutMs: {
+          type: "integer",
+          minimum: 1e3,
+          maximum: 3e5
+        }
+      }
+    },
+    github: {
+      type: "object",
+      additionalProperties: false,
+      required: ["allowedRepos", "draftPrOnly", "botMention", "maxCommentBytes"],
+      properties: {
+        allowedRepos: {
+          type: "array",
+          items: {
+            type: "string",
+            pattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+          }
+        },
+        draftPrOnly: { type: "boolean" },
+        botMention: {
+          type: "string",
+          minLength: 2,
+          maxLength: 64
+        },
+        maxCommentBytes: {
+          type: "integer",
+          minimum: 256,
+          maximum: 65536
+        }
+      }
+    }
+  }
+};
+
+// schemas/provenance-entry.schema.json
+var provenance_entry_schema_default = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  $id: "https://featureracer.dev/schemas/provenance-entry.schema.json",
+  title: "ProvenanceEntry",
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "schemaVersion",
+    "seq",
+    "runId",
+    "stage",
+    "outcome",
+    "actor",
+    "timestamp",
+    "policyDigest",
+    "inputDigests",
+    "outputDigest",
+    "prevHash",
+    "entryHash"
+  ],
+  properties: {
+    schemaVersion: { const: "1.0.0" },
+    seq: { type: "integer", minimum: 1 },
+    runId: {
+      type: "string",
+      pattern: "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    stage: {
+      type: "string",
+      enum: [
+        "intel_ingested",
+        "license_evaluated",
+        "spec_drafted",
+        "spec_approved",
+        "spec_rejected",
+        "handoff_signed",
+        "handoff_verified",
+        "clean_room_qa",
+        "agent_executed",
+        "patch_verified",
+        "publish_completed"
+      ]
+    },
+    outcome: {
+      type: "string",
+      enum: ["allowed", "denied", "passed", "failed"]
+    },
+    actor: { type: "string", minLength: 1, maxLength: 100 },
+    timestamp: { type: "string", format: "date-time" },
+    policyDigest: { type: "string", format: "sha256" },
+    inputDigests: {
+      type: "array",
+      items: { type: "string", format: "sha256" }
+    },
+    outputDigest: { type: "string", format: "sha256" },
+    prevHash: { type: "string", format: "sha256" },
+    entryHash: { type: "string", format: "sha256" },
+    keyId: {
+      type: "string",
+      pattern: "^ed25519:[0-9a-f]{16}$"
+    },
+    signature: {
+      type: "string",
+      pattern: "^[A-Za-z0-9_-]{40,200}$"
+    },
+    metadata: {
+      type: "object",
+      additionalProperties: true
+    }
+  }
+};
+
+// schemas/signed-handoff.schema.json
+var signed_handoff_schema_default = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  $id: "https://featureracer.dev/schemas/signed-handoff.schema.json",
+  title: "SignedHandoff",
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "schemaVersion",
+    "handoffId",
+    "issuedAt",
+    "expiresAt",
+    "policyDigest",
+    "specDigest",
+    "payloadDigest",
+    "keyId",
+    "algorithm",
+    "signature",
+    "approval",
+    "spec"
+  ],
+  properties: {
+    schemaVersion: { const: "1.0.0" },
+    handoffId: {
+      type: "string",
+      pattern: "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    issuedAt: { type: "string", format: "date-time" },
+    expiresAt: { type: "string", format: "date-time" },
+    policyDigest: { type: "string", format: "sha256" },
+    specDigest: { type: "string", format: "sha256" },
+    payloadDigest: { type: "string", format: "sha256" },
+    keyId: {
+      type: "string",
+      pattern: "^ed25519:[0-9a-f]{16}$"
+    },
+    algorithm: { const: "ed25519" },
+    signature: {
+      type: "string",
+      pattern: "^[A-Za-z0-9_-]{40,200}$"
+    },
+    approval: {
+      type: "object",
+      additionalProperties: false,
+      required: ["actor", "actorType", "approvedAt"],
+      properties: {
+        actor: { type: "string", minLength: 1, maxLength: 100 },
+        actorType: { type: "string", enum: ["User", "Automation"] },
+        approvedAt: { type: "string", format: "date-time" },
+        reason: { type: "string", maxLength: 500 }
+      }
+    },
+    spec: { $ref: "clean-room-spec.schema.json" }
+  }
+};
+
+// schemas/verification-receipt.schema.json
+var verification_receipt_schema_default = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  $id: "https://featureracer.dev/schemas/verification-receipt.schema.json",
+  title: "VerificationReceipt",
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "schemaVersion",
+    "runId",
+    "handoffId",
+    "policyDigest",
+    "specDigest",
+    "patchDigest",
+    "passed",
+    "changedFiles",
+    "diffBytes",
+    "checks",
+    "violations",
+    "verifiedAt"
+  ],
+  properties: {
+    schemaVersion: { const: "1.0.0" },
+    runId: {
+      type: "string",
+      pattern: "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    handoffId: {
+      type: "string",
+      pattern: "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    policyDigest: { type: "string", format: "sha256" },
+    specDigest: { type: "string", format: "sha256" },
+    patchDigest: { type: "string", format: "sha256" },
+    passed: { type: "boolean" },
+    changedFiles: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["path", "status", "bytes"],
+        properties: {
+          path: { type: "string", minLength: 1, maxLength: 500 },
+          status: {
+            type: "string",
+            enum: ["added", "modified", "deleted", "renamed"]
+          },
+          bytes: { type: "integer", minimum: 0 }
+        }
+      }
+    },
+    diffBytes: { type: "integer", minimum: 0 },
+    checks: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["command", "exitCode", "passed", "durationMs", "outputSnippet"],
+        properties: {
+          command: {
+            type: "array",
+            items: { type: "string" }
+          },
+          exitCode: { type: "integer" },
+          passed: { type: "boolean" },
+          durationMs: { type: "integer", minimum: 0 },
+          outputSnippet: { type: "string", maxLength: 4e3 }
+        }
+      }
+    },
+    violations: {
+      type: "array",
+      items: { type: "string", maxLength: 500 }
+    },
+    verifiedAt: { type: "string", format: "date-time" }
+  }
+};
+
+// packages/core/src/schema-validator.ts
+var SCHEMAS = {
+  policy: policy_schema_default,
+  "intelligence-signal": intelligence_signal_schema_default,
+  "clean-room-spec": clean_room_spec_schema_default,
+  "clean-room-message": clean_room_message_schema_default,
+  "signed-handoff": signed_handoff_schema_default,
+  "agent-result": agent_result_schema_default,
+  "verification-receipt": verification_receipt_schema_default,
+  "provenance-entry": provenance_entry_schema_default
+};
+var FILE_REF_MAP = {
+  "policy.schema.json": "policy",
+  "intelligence-signal.schema.json": "intelligence-signal",
+  "clean-room-spec.schema.json": "clean-room-spec",
+  "clean-room-message.schema.json": "clean-room-message",
+  "signed-handoff.schema.json": "signed-handoff",
+  "agent-result.schema.json": "agent-result",
+  "verification-receipt.schema.json": "verification-receipt",
+  "provenance-entry.schema.json": "provenance-entry"
+};
+var ISO_DATE_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+var SHA256_RE = /^[0-9a-f]{64}$/;
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function resolveRef(ref, rootSchema) {
+  if (ref.startsWith("#/$defs/")) {
+    const key = ref.slice("#/$defs/".length);
+    const defs = rootSchema.$defs;
+    if (isPlainObject(defs) && isPlainObject(defs[key])) {
+      return { schema: defs[key], root: rootSchema };
+    }
+    throw new Error(`Unresolved local schema ref: ${ref}`);
+  }
+  const targetName = FILE_REF_MAP[ref];
+  if (targetName) {
+    const target = SCHEMAS[targetName];
+    return { schema: target, root: target };
+  }
+  throw new Error(`Unsupported schema ref: ${ref}`);
+}
+function validateNode(schema, rootSchema, value, path, errors) {
+  if (typeof schema.$ref === "string") {
+    const resolved = resolveRef(schema.$ref, rootSchema);
+    validateNode(resolved.schema, resolved.root, value, path, errors);
+    return;
+  }
+  if ("const" in schema && value !== schema.const) {
+    errors.push(`${path}: must equal ${JSON.stringify(schema.const)}`);
+    return;
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+    errors.push(`${path}: must be one of ${schema.enum.map((v) => JSON.stringify(v)).join(", ")}`);
+    return;
+  }
+  const expectedType = schema.type;
+  if (typeof expectedType === "string") {
+    if (expectedType === "object") {
+      if (!isPlainObject(value)) {
+        errors.push(`${path}: must be an object`);
+        return;
+      }
+      if (Array.isArray(schema.required)) {
+        for (const reqKey of schema.required) {
+          if (typeof reqKey === "string" && !(reqKey in value)) {
+            errors.push(`${path}: missing required property "${reqKey}"`);
+          }
+        }
+      }
+      const props = isPlainObject(schema.properties) ? schema.properties : {};
+      const allowAdditional = schema.additionalProperties !== false;
+      for (const [key, propVal] of Object.entries(value)) {
+        const propSchema = props[key];
+        if (!propSchema) {
+          if (!allowAdditional) {
+            errors.push(`${path}: unexpected property "${key}"`);
+          }
+          continue;
+        }
+        validateNode(propSchema, rootSchema, propVal, `${path}.${key}`, errors);
+      }
+      return;
+    }
+    if (expectedType === "array") {
+      if (!Array.isArray(value)) {
+        errors.push(`${path}: must be an array`);
+        return;
+      }
+      if (typeof schema.minItems === "number" && value.length < schema.minItems) {
+        errors.push(`${path}: must contain at least ${schema.minItems} item(s)`);
+      }
+      if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
+        errors.push(`${path}: must contain at most ${schema.maxItems} item(s)`);
+      }
+      if (isPlainObject(schema.items)) {
+        for (let i = 0; i < value.length; i += 1) {
+          validateNode(schema.items, rootSchema, value[i], `${path}[${i}]`, errors);
+        }
+      }
+      return;
+    }
+    if (expectedType === "string") {
+      if (typeof value !== "string") {
+        errors.push(`${path}: must be a string`);
+        return;
+      }
+      if (typeof schema.minLength === "number" && value.length < schema.minLength) {
+        errors.push(`${path}: length must be >= ${schema.minLength}`);
+      }
+      if (typeof schema.maxLength === "number" && value.length > schema.maxLength) {
+        errors.push(`${path}: length must be <= ${schema.maxLength}`);
+      }
+      if (typeof schema.pattern === "string") {
+        const re = new RegExp(schema.pattern);
+        if (!re.test(value)) {
+          errors.push(`${path}: does not match pattern ${schema.pattern}`);
+        }
+      }
+      if (schema.format === "date-time") {
+        if (!ISO_DATE_TIME_RE.test(value) || Number.isNaN(Date.parse(value))) {
+          errors.push(`${path}: must be a valid RFC3339 date-time`);
+        }
+      } else if (schema.format === "sha256") {
+        if (!SHA256_RE.test(value)) {
+          errors.push(`${path}: must be a 64-character lowercase sha256 hex digest`);
+        }
+      }
+      return;
+    }
+    if (expectedType === "integer" || expectedType === "number") {
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        errors.push(`${path}: must be a finite ${expectedType}`);
+        return;
+      }
+      if (expectedType === "integer" && !Number.isInteger(value)) {
+        errors.push(`${path}: must be an integer`);
+        return;
+      }
+      if (typeof schema.minimum === "number" && value < schema.minimum) {
+        errors.push(`${path}: must be >= ${schema.minimum}`);
+      }
+      if (typeof schema.maximum === "number" && value > schema.maximum) {
+        errors.push(`${path}: must be <= ${schema.maximum}`);
+      }
+      return;
+    }
+    if (expectedType === "boolean") {
+      if (typeof value !== "boolean") {
+        errors.push(`${path}: must be a boolean`);
+      }
+      return;
+    }
+    if (expectedType === "null" && value !== null) {
+      errors.push(`${path}: must be null`);
+    }
+  }
+}
+function validateAgainstSchema(schemaName, value) {
+  const schema = SCHEMAS[schemaName];
+  const errors = [];
+  validateNode(schema, schema, value, "$", errors);
+  return { valid: errors.length === 0, errors };
+}
+function assertValidSchema(schemaName, value) {
+  const result = validateAgainstSchema(schemaName, value);
+  if (!result.valid) {
+    throw new Error(`Schema validation failed (${schemaName}): ${result.errors.join("; ")}`);
+  }
+}
+
+// config/featureracer.default.json
+var featureracer_default_default = {
+  schemaVersion: "1.0.0",
+  features: {
+    liveCompetitorMonitoring: false,
+    sourceCodeResearch: false,
+    paidModelCalls: false,
+    productionRepoWrites: false,
+    externalCliAgents: false
+  },
+  intake: {
+    licensePolicyMode: "always_clean_room",
+    retainLegalEvidence: true,
+    allowedSourceKinds: ["synthetic_fixture", "internal_prd", "customer_feedback", "public_docs"],
+    maxSignalBytes: 32768,
+    trackedSources: [
+      {
+        sourceId: "ref-gateway-alpha",
+        label: "Reference API Gateway Alpha",
+        repoOrProductUrl: "https://docs.example.com/gateway-alpha",
+        licenseClass: "proprietary_or_other",
+        spdxLicense: "NOASSERTION",
+        ingestionMode: "public_behavioral_only",
+        enabled: true,
+        publicDocsUrls: ["https://docs.example.com/gateway-alpha/rate-limits"]
+      },
+      {
+        sourceId: "ref-gateway-beta",
+        label: "Reference Edge Proxy Beta",
+        repoOrProductUrl: "https://docs.example.com/edge-beta",
+        licenseClass: "proprietary_or_other",
+        spdxLicense: "NOASSERTION",
+        ingestionMode: "public_behavioral_only",
+        enabled: true,
+        publicDocsUrls: ["https://docs.example.com/edge-beta/retry-headers"]
+      }
+    ]
+  },
+  approvals: {
+    mode: "automated",
+    requireHumanApproval: false,
+    automationPrincipal: "featureracer-automation",
+    allowedApprovers: ["maintainer", "lead-engineer"],
+    handoffTtlSeconds: 3600,
+    trustedKeyIds: []
+  },
+  agents: {
+    allowedProviders: ["synthetic"],
+    maxBudgetUsd: 0,
+    allowedCliBinaries: [],
+    timeoutMs: 3e4
+  },
+  verification: {
+    maxChangedFiles: 10,
+    maxDiffBytes: 65536,
+    forbiddenPathPrefixes: [".github/", "secrets/", "infra/"],
+    requiredChecks: [["node", "--test"]],
+    checkTimeoutMs: 3e4
+  },
+  github: {
+    allowedRepos: ["featureracer/sandbox-demo"],
+    draftPrOnly: true,
+    botMention: "@featureracer",
+    maxCommentBytes: 16384
+  }
+};
+
+// packages/policy/src/defaults.ts
+var DEFAULT_POLICY = structuredClone(
+  featureracer_default_default
+);
+
+// packages/policy/src/loader.ts
+import { readFileSync } from "node:fs";
+
+// packages/policy/src/license-governance.ts
+var PERMISSIVE_SPDX_LICENSES = /* @__PURE__ */ new Set([
+  "MIT",
+  "ISC",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "Apache-2.0",
+  "0BSD",
+  "Unlicense"
+]);
+var NOTICE_EXEMPT_SPDX = /* @__PURE__ */ new Set(["0BSD", "Unlicense"]);
+function resolveSourceLicenseRule(policy, source) {
+  const spdxLicense = source.spdxLicense ?? "NOASSERTION";
+  const licensePolicyMode = policy.intake.licensePolicyMode;
+  if (licensePolicyMode === "always_clean_room") {
+    return {
+      sourceId: source.sourceId,
+      spdxLicense,
+      licenseClass: source.licenseClass,
+      licensePolicyMode,
+      effectiveMode: "clean_room_required",
+      codeReuseAllowed: false,
+      attributionNoticeRequired: false,
+      legalEvidenceRequired: policy.intake.retainLegalEvidence,
+      reason: "Project policy sets licensePolicyMode=always_clean_room, overriding license permissions and forcing clean-room behavioral reimplementation."
+    };
+  }
+  const isPermissiveSpdx = source.licenseClass === "permissive_oss" && PERMISSIVE_SPDX_LICENSES.has(spdxLicense);
+  if (isPermissiveSpdx && source.ingestionMode === "licensed_oss_reference" && policy.features.sourceCodeResearch) {
+    const attributionNoticeRequired = !NOTICE_EXEMPT_SPDX.has(spdxLicense);
+    return {
+      sourceId: source.sourceId,
+      spdxLicense,
+      licenseClass: source.licenseClass,
+      licensePolicyMode,
+      effectiveMode: "permissive_oss_reuse",
+      codeReuseAllowed: true,
+      attributionNoticeRequired,
+      legalEvidenceRequired: true,
+      reason: attributionNoticeRequired ? `Permissive SPDX license (${spdxLicense}) permits licensed reference reuse with mandatory copyright and license notice preservation.` : `Permissive SPDX license (${spdxLicense}) permits reference reuse without downstream notice obligation.`
+    };
+  }
+  return {
+    sourceId: source.sourceId,
+    spdxLicense,
+    licenseClass: source.licenseClass,
+    licensePolicyMode,
+    effectiveMode: "clean_room_required",
+    codeReuseAllowed: false,
+    attributionNoticeRequired: false,
+    legalEvidenceRequired: true,
+    reason: source.licenseClass === "permissive_oss" ? "Clean-room required because sourceCodeResearch or licensed_oss_reference is not enabled." : `Restrictive or unverified license (${source.licenseClass}, ${spdxLicense}) mandates strict clean-room behavioral reimplementation.`
+  };
+}
+
+// packages/policy/src/loader.ts
+function computePolicyDigest(policy) {
+  return digestValue(policy);
+}
+function parsePolicy(raw) {
+  const schemaCheck = validateAgainstSchema("policy", raw);
+  if (!schemaCheck.valid) {
+    throw new Error(`Invalid policy: ${schemaCheck.errors.join("; ")}`);
+  }
+  const policy = raw;
+  const invariantErrors = [];
+  if (policy.approvals.mode === "approval_required" && !policy.approvals.requireHumanApproval) {
+    invariantErrors.push(
+      'approvals.requireHumanApproval must be true when approvals.mode is "approval_required"'
+    );
+  }
+  if (policy.approvals.automationPrincipal.includes("*")) {
+    invariantErrors.push("approvals.automationPrincipal cannot contain wildcards");
+  }
+  if (!policy.features.paidModelCalls && policy.agents.maxBudgetUsd > 0) {
+    invariantErrors.push("agents.maxBudgetUsd must be 0 while features.paidModelCalls is false");
+  }
+  if (policy.approvals.allowedApprovers.some((a) => a.includes("*"))) {
+    invariantErrors.push("approvals.allowedApprovers cannot contain wildcards");
+  }
+  if (policy.github.allowedRepos.some((r) => r.includes("*"))) {
+    invariantErrors.push("github.allowedRepos cannot contain wildcards");
+  }
+  if (policy.agents.allowedCliBinaries.some((b) => b.includes("*"))) {
+    invariantErrors.push("agents.allowedCliBinaries cannot contain wildcards");
+  }
+  if (scanSecrets(policy).length > 0) {
+    invariantErrors.push("policy configuration must not contain secret literals");
+  }
+  const seenSourceIds = /* @__PURE__ */ new Set();
+  for (const source of policy.intake.trackedSources ?? []) {
+    if (seenSourceIds.has(source.sourceId)) {
+      invariantErrors.push(`Duplicate trackedSource sourceId "${source.sourceId}"`);
+    }
+    seenSourceIds.add(source.sourceId);
+    const urlTaint = [
+      ...scanCleanRoomTaint(source.repoOrProductUrl),
+      ...scanCleanRoomTaint(source.publicDocsUrls ?? [])
+    ];
+    if (urlTaint.length > 0) {
+      invariantErrors.push(
+        `Tracked source "${source.sourceId}" contains disallowed source URL or taint`
+      );
+    }
+    if (source.ingestionMode === "licensed_oss_reference") {
+      if (policy.intake.licensePolicyMode !== "license_aware") {
+        invariantErrors.push(
+          `Tracked source "${source.sourceId}" cannot use licensed_oss_reference when intake.licensePolicyMode is "always_clean_room"`
+        );
+      }
+      if (source.licenseClass !== "permissive_oss" || !policy.features.sourceCodeResearch || !source.spdxLicense || !PERMISSIVE_SPDX_LICENSES.has(source.spdxLicense)) {
+        invariantErrors.push(
+          `Tracked source "${source.sourceId}" cannot use licensed_oss_reference unless licenseClass is permissive_oss, spdxLicense is an allowlisted permissive SPDX ID, and features.sourceCodeResearch is true`
+        );
+      }
+    }
+  }
+  if (invariantErrors.length > 0) {
+    throw new Error(`Policy invariant violation: ${invariantErrors.join("; ")}`);
+  }
+  const normalized = JSON.parse(canonicalJson(policy));
+  return {
+    policy: normalized,
+    policyDigest: computePolicyDigest(normalized)
+  };
+}
+function loadPolicyFromFile(filePath) {
+  const text = readFileSync(filePath, "utf8");
+  return parsePolicy(JSON.parse(text));
+}
+
+// packages/policy/src/evaluator.ts
+function allow(code, policyDigest, reasons = []) {
+  return { allowed: true, code, reasons, policyDigest };
+}
+function deny(code, policyDigest, reasons) {
+  return { allowed: false, code, reasons, policyDigest };
+}
+function evaluateIntelligenceIntake(policy, signal) {
+  const policyDigest = computePolicyDigest(policy);
+  const schema = validateAgainstSchema("intelligence-signal", signal);
+  if (!schema.valid) {
+    return deny("INVALID_SIGNAL_SCHEMA", policyDigest, schema.errors);
+  }
+  const sig = signal;
+  const bytes = Buffer.byteLength(canonicalJson(sig), "utf8");
+  if (bytes > policy.intake.maxSignalBytes) {
+    return deny("SIGNAL_TOO_LARGE", policyDigest, [
+      `Signal size ${bytes} bytes exceeds limit ${policy.intake.maxSignalBytes}.`
+    ]);
+  }
+  if (sig.sourceKind === "live_web_scrape" && !policy.features.liveCompetitorMonitoring) {
+    return deny("LIVE_MONITORING_DISABLED", policyDigest, [
+      "liveCompetitorMonitoring is disabled by policy."
+    ]);
+  }
+  if (sig.sourceKind === "competitor_source_code" && !policy.features.sourceCodeResearch) {
+    return deny("SOURCE_CODE_RESEARCH_DISABLED", policyDigest, [
+      "sourceCodeResearch is disabled by policy."
+    ]);
+  }
+  if (!policy.intake.allowedSourceKinds.includes(sig.sourceKind)) {
+    return deny("SOURCE_KIND_NOT_ALLOWED", policyDigest, [
+      `sourceKind "${sig.sourceKind}" is not permitted by policy.intake.allowedSourceKinds.`
+    ]);
+  }
+  if (sig.trackedSourceId) {
+    const source = policy.intake.trackedSources?.find((s) => s.sourceId === sig.trackedSourceId);
+    if (!source) {
+      return deny("TRACKED_SOURCE_UNKNOWN", policyDigest, [
+        `trackedSourceId "${sig.trackedSourceId}" is not registered in policy.intake.trackedSources.`
+      ]);
+    }
+    if (!source.enabled) {
+      return deny("TRACKED_SOURCE_DISABLED", policyDigest, [
+        `Tracked source "${sig.trackedSourceId}" is disabled by policy.`
+      ]);
+    }
+    if (source.ingestionMode === "public_behavioral_only" && sig.sourceKind === "competitor_source_code") {
+      return deny("TRACKED_SOURCE_CLEAN_ROOM_ONLY", policyDigest, [
+        `Tracked source "${sig.trackedSourceId}" permits public_behavioral_only ingestion.`
+      ]);
+    }
+  }
+  const secrets = scanSecrets(sig);
+  if (secrets.length > 0) {
+    return deny(
+      "SECRET_DETECTED",
+      policyDigest,
+      secrets.map((f) => `Secret (${f.rule}) detected at ${f.path}: ${f.preview}`)
+    );
+  }
+  const taint = scanCleanRoomTaint(sig);
+  if (taint.length > 0) {
+    return deny(
+      "CLEAN_ROOM_TAINT",
+      policyDigest,
+      taint.map((f) => `Clean-room taint (${f.rule}) at ${f.path}: ${f.preview}`)
+    );
+  }
+  return allow("INTAKE_ALLOWED", policyDigest);
+}
+function evaluateSpecDraft(policy, spec) {
+  const policyDigest = computePolicyDigest(policy);
+  const schema = validateAgainstSchema("clean-room-spec", spec);
+  if (!schema.valid) {
+    return deny("INVALID_SPEC_SCHEMA", policyDigest, schema.errors);
+  }
+  const typed = spec;
+  if (isProtectedPath(typed.targetModule)) {
+    return deny("PROTECTED_TARGET_MODULE", policyDigest, [
+      `Target module path "${typed.targetModule}" is protected or invalid.`
+    ]);
+  }
+  for (const prefix of policy.verification.forbiddenPathPrefixes) {
+    if (typed.targetModule.startsWith(prefix)) {
+      return deny("FORBIDDEN_TARGET_PREFIX", policyDigest, [
+        `Target module "${typed.targetModule}" matches forbidden prefix "${prefix}".`
+      ]);
+    }
+  }
+  const secrets = scanSecrets(typed);
+  if (secrets.length > 0) {
+    return deny(
+      "SECRET_DETECTED",
+      policyDigest,
+      secrets.map((f) => `Secret (${f.rule}) detected at ${f.path}: ${f.preview}`)
+    );
+  }
+  const taint = scanCleanRoomTaint(typed);
+  if (taint.length > 0) {
+    return deny(
+      "CLEAN_ROOM_TAINT",
+      policyDigest,
+      taint.map((f) => `Clean-room taint (${f.rule}) at ${f.path}: ${f.preview}`)
+    );
+  }
+  const mentions = scanDownstreamMentions(typed, policy.intake.trackedSources);
+  if (mentions.length > 0) {
+    return deny(
+      "DOWNSTREAM_COMPETITOR_MENTION",
+      policyDigest,
+      mentions.map(
+        (f) => `Disallowed competitor or copy reference (${f.rule}) at ${f.path}: ${f.preview}`
+      )
+    );
+  }
+  return allow("SPEC_ALLOWED", policyDigest);
+}
+function evaluateApproval(policy, actor, actorType, spec) {
+  const policyDigest = computePolicyDigest(policy);
+  const reasons = [];
+  if (actorType === "User") {
+    if (!policy.approvals.allowedApprovers.includes(actor)) {
+      reasons.push(`Actor "${actor}" is not in approvals.allowedApprovers.`);
+    }
+  } else if (actorType === "Automation") {
+    if (policy.approvals.mode !== "automated" || policy.approvals.requireHumanApproval) {
+      reasons.push(
+        "Automation approval is disabled because policy requires human approval (approvals.mode=approval_required)."
+      );
+    } else if (actor !== policy.approvals.automationPrincipal) {
+      reasons.push(
+        `Automation actor "${actor}" does not match approvals.automationPrincipal "${policy.approvals.automationPrincipal}".`
+      );
+    }
+  } else {
+    reasons.push(
+      `Approver "${actor}" has actorType "${actorType}"; only "User" or authorized "Automation" is allowed.`
+    );
+  }
+  if (reasons.length > 0) {
+    return deny("APPROVAL_UNAUTHORIZED", policyDigest, reasons);
+  }
+  const specDecision = evaluateSpecDraft(policy, spec);
+  if (!specDecision.allowed) {
+    return specDecision;
+  }
+  return allow("APPROVAL_AUTHORIZED", policyDigest);
+}
+function evaluateAgentRun(policy, request) {
+  const policyDigest = computePolicyDigest(policy);
+  const reasons = [];
+  if (!policy.agents.allowedProviders.includes(request.provider)) {
+    reasons.push(`Provider "${request.provider}" is not listed in agents.allowedProviders.`);
+  }
+  if (request.isPaid && !policy.features.paidModelCalls) {
+    reasons.push("Paid model calls are disabled (features.paidModelCalls is false).");
+  }
+  if (request.estimatedCostUsd < 0 || !Number.isFinite(request.estimatedCostUsd)) {
+    reasons.push("Estimated cost must be a finite non-negative number.");
+  } else if (request.estimatedCostUsd > policy.agents.maxBudgetUsd) {
+    reasons.push(
+      `Estimated cost $${request.estimatedCostUsd} exceeds maxBudgetUsd $${policy.agents.maxBudgetUsd}.`
+    );
+  }
+  if (request.requiresExternalCli) {
+    if (!policy.features.externalCliAgents) {
+      reasons.push("External CLI agents are disabled (features.externalCliAgents is false).");
+    } else if (!request.cliBinary || !policy.agents.allowedCliBinaries.includes(request.cliBinary)) {
+      reasons.push(
+        `CLI binary "${request.cliBinary ?? ""}" is not allowlisted in agents.allowedCliBinaries.`
+      );
+    }
+  }
+  if (reasons.length > 0) {
+    return deny("AGENT_RUN_DENIED", policyDigest, reasons);
+  }
+  return allow("AGENT_RUN_ALLOWED", policyDigest);
+}
+function evaluatePatch(policy, patch) {
+  const policyDigest = computePolicyDigest(policy);
+  const reasons = [];
+  if (patch.files.length === 0) {
+    reasons.push("Patch modified zero files.");
+  }
+  if (patch.files.length > policy.verification.maxChangedFiles) {
+    reasons.push(
+      `Changed file count ${patch.files.length} exceeds limit ${policy.verification.maxChangedFiles}.`
+    );
+  }
+  if (patch.diffBytes > policy.verification.maxDiffBytes) {
+    reasons.push(
+      `Diff size ${patch.diffBytes} bytes exceeds limit ${policy.verification.maxDiffBytes}.`
+    );
+  }
+  const isPermissiveReuse = patch.licenseContext?.effectiveMode === "permissive_oss_reuse";
+  for (const file of patch.files) {
+    if (isProtectedPath(file.path)) {
+      reasons.push(`Modified protected path "${file.path}".`);
+    }
+    for (const prefix of policy.verification.forbiddenPathPrefixes) {
+      if (file.path.startsWith(prefix)) {
+        reasons.push(`Path "${file.path}" is inside forbidden prefix "${prefix}".`);
+      }
+    }
+    for (const finding of scanSecrets(file.addedContent)) {
+      reasons.push(`Secret (${finding.rule}) in "${file.path}": ${finding.preview}`);
+    }
+    if (!isPermissiveReuse) {
+      for (const finding of scanCleanRoomTaint(file.addedContent, { allowSourceCode: true })) {
+        reasons.push(
+          `Clean-room violation (${finding.rule}) in "${file.path}": ${finding.preview}`
+        );
+      }
+      for (const finding of scanDownstreamMentions(
+        file.addedContent,
+        policy.intake.trackedSources
+      )) {
+        reasons.push(
+          `Downstream competitor mention (${finding.rule}) in "${file.path}": ${finding.preview}`
+        );
+      }
+    }
+  }
+  if (isPermissiveReuse && patch.licenseContext?.attributionNoticeRequired && patch.licenseContext.spdxLicense) {
+    const requiredSpdx = patch.licenseContext.spdxLicense;
+    const hasNoticeFile = patch.files.some(
+      (f) => (f.path === "THIRD_PARTY_NOTICES.md" || f.path === "NOTICE") && f.addedContent.includes(requiredSpdx)
+    );
+    if (!hasNoticeFile) {
+      return deny("MISSING_LICENSE_ATTRIBUTION", policyDigest, [
+        `Permissive OSS code reuse (${requiredSpdx}) requires a THIRD_PARTY_NOTICES.md or NOTICE entry containing "${requiredSpdx}".`
+      ]);
+    }
+  }
+  if (reasons.length > 0) {
+    return deny("PATCH_POLICY_VIOLATION", policyDigest, reasons);
+  }
+  return allow("PATCH_ALLOWED", policyDigest);
+}
+function evaluatePublish(policy, request) {
+  const policyDigest = computePolicyDigest(policy);
+  if (!policy.github.allowedRepos.includes(request.repository)) {
+    return deny("REPO_NOT_ALLOWED", policyDigest, [
+      `Repository "${request.repository}" is not in github.allowedRepos.`
+    ]);
+  }
+  if (policy.github.draftPrOnly && !request.draft) {
+    return deny("DRAFT_PR_REQUIRED", policyDigest, [
+      "Policy requires draftPrOnly: true; non-draft PRs are denied."
+    ]);
+  }
+  if (request.mode === "dry_run") {
+    return allow("DRY_RUN_PUBLISH_ALLOWED", policyDigest);
+  }
+  if (!policy.features.productionRepoWrites) {
+    return deny("PRODUCTION_WRITES_DISABLED", policyDigest, [
+      "Live repository writes are disabled (features.productionRepoWrites is false)."
+    ]);
+  }
+  return allow("LIVE_PUBLISH_ALLOWED", policyDigest);
+}
+
+// packages/github/src/client.ts
+var DryRunGitHubTransport = class {
+  mode = "dry_run";
+  comments = [];
+  pullRequests = [];
+  policy;
+  constructor(policy) {
+    this.policy = policy;
+  }
+  async postComment(req) {
+    const decision = evaluatePublish(this.policy, {
+      mode: "dry_run",
+      repository: req.repository,
+      draft: true
+    });
+    if (!decision.allowed) {
+      throw new Error(`Dry-run publish denied (${decision.code}): ${decision.reasons.join("; ")}`);
+    }
+    const id = this.comments.length + 1;
+    this.comments.push({ ...req, id });
+    return {
+      dryRun: true,
+      id,
+      url: `https://github.com/${req.repository}/issues/${req.issueNumber}#issuecomment-dryrun-${id}`
+    };
+  }
+  async createDraftPullRequest(req) {
+    const decision = evaluatePublish(this.policy, {
+      mode: "dry_run",
+      repository: req.repository,
+      draft: req.draft
+    });
+    if (!decision.allowed) {
+      throw new Error(`Dry-run PR denied (${decision.code}): ${decision.reasons.join("; ")}`);
+    }
+    const number = this.pullRequests.length + 100;
+    this.pullRequests.push({ ...req, number });
+    return {
+      dryRun: true,
+      number,
+      url: `https://github.com/${req.repository}/pull/${number}`
+    };
+  }
+};
+var RestGitHubTransport = class {
+  mode = "live";
+  policy;
+  token;
+  apiBaseUrl;
+  fetchImpl;
+  constructor(options) {
+    this.policy = options.policy;
+    this.token = options.token;
+    this.apiBaseUrl = (options.apiBaseUrl ?? "https://api.github.com").replace(/\/+$/, "");
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+  assertLiveAuthorized(repository, draft = true) {
+    if (!this.token) {
+      throw new Error("Missing GitHub token for live transport.");
+    }
+    const decision = evaluatePublish(this.policy, {
+      mode: "live",
+      repository,
+      draft
+    });
+    if (!decision.allowed) {
+      throw new Error(
+        `Live GitHub write denied (${decision.code}): ${decision.reasons.join("; ")}`
+      );
+    }
+  }
+  async postComment(req) {
+    this.assertLiveAuthorized(req.repository, true);
+    const body = sanitizeForDisplay(req.body).slice(0, this.policy.github.maxCommentBytes);
+    const response = await this.fetchImpl(
+      `${this.apiBaseUrl}/repos/${req.repository}/issues/${req.issueNumber}/comments`,
+      {
+        method: "POST",
+        headers: {
+          accept: "application/vnd.github+json",
+          authorization: `Bearer ${this.token}`,
+          "content-type": "application/json",
+          "user-agent": "featureracer-bot/0.1",
+          "x-github-api-version": "2022-11-28"
+        },
+        body: JSON.stringify({ body }),
+        signal: AbortSignal.timeout(15e3)
+      }
+    );
+    if (!response.ok) {
+      const errBody = sanitizeForDisplay(await response.text());
+      throw new Error(`GitHub comment post failed (${response.status}): ${errBody.slice(0, 200)}`);
+    }
+    const json = await response.json();
+    return { dryRun: false, id: json.id, url: json.html_url };
+  }
+  async createDraftPullRequest(req) {
+    this.assertLiveAuthorized(req.repository, req.draft);
+    const body = sanitizeForDisplay(req.body).slice(0, this.policy.github.maxCommentBytes);
+    const response = await this.fetchImpl(`${this.apiBaseUrl}/repos/${req.repository}/pulls`, {
+      method: "POST",
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${this.token}`,
+        "content-type": "application/json",
+        "user-agent": "featureracer-bot/0.1",
+        "x-github-api-version": "2022-11-28"
+      },
+      body: JSON.stringify({
+        title: sanitizeForDisplay(req.title).slice(0, 240),
+        head: req.head,
+        base: req.base,
+        body,
+        draft: true
+      }),
+      signal: AbortSignal.timeout(15e3)
+    });
+    if (!response.ok) {
+      const errBody = sanitizeForDisplay(await response.text());
+      throw new Error(`GitHub PR creation failed (${response.status}): ${errBody.slice(0, 200)}`);
+    }
+    const json = await response.json();
+    return { dryRun: false, number: json.number, url: json.html_url };
+  }
+};
+
+// packages/handoff/src/keys.ts
+import { createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
+function deriveKeyId(publicKeyPem) {
+  const der = createPublicKey(publicKeyPem).export({ type: "spki", format: "der" });
+  return `ed25519:${sha256Hex(der).slice(0, 16)}`;
+}
+function derivePublicKeyPem(privateKeyPem) {
+  const priv = createPrivateKey(privateKeyPem);
+  const pub = createPublicKey(priv);
+  return pub.export({ type: "spki", format: "pem" }).toString();
+}
+
+// packages/handoff/src/signer.ts
+import { sign } from "node:crypto";
+import { existsSync, readFileSync as readFileSync2 } from "node:fs";
+import { join } from "node:path";
+var FALLBACK_SPEC_SYNTHESIZER_PROMPT = "Zone A Clean-Room Spec Synthesizer: emit purely behavioral requirements, acceptance criteria, non-goals, and opaque provenance digests.";
+function loadPromptText(filename) {
+  const candidates = [
+    new URL(`../../../prompts/${filename}`, import.meta.url),
+    new URL(`../prompts/${filename}`, import.meta.url),
+    join(process.cwd(), "prompts", filename)
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return readFileSync2(candidate, "utf8");
+    }
+  }
+  return FALLBACK_SPEC_SYNTHESIZER_PROMPT;
+}
+function normalizeSpecId(intelId) {
+  const raw = intelId.startsWith("intel-") ? `spec-${intelId.slice("intel-".length)}` : `spec-${intelId}`;
+  return raw.toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 64);
+}
+function dedupeStrings(items, limit) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of items) {
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+function draftCleanRoomSpecFromSignals(signals, policy, options) {
+  if (signals.length === 0) {
+    throw new Error("At least one intelligence signal is required to draft a clean-room spec.");
+  }
+  for (const signal of signals) {
+    const intakeDecision = evaluateIntelligenceIntake(policy, signal);
+    if (!intakeDecision.allowed) {
+      throw new Error(
+        `Intelligence signal "${signal.intelId}" denied (${intakeDecision.code}): ${intakeDecision.reasons.join("; ")}`
+      );
+    }
+  }
+  const primary = signals[0];
+  if (!primary) {
+    throw new Error("Missing primary intelligence signal.");
+  }
+  const promptText = loadPromptText("spec-synthesizer.md");
+  const promptDigest = sha256Hex(promptText);
+  const synthesizedAt = options?.synthesizedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+  const provenanceRefs = signals.map((signal) => ({
+    intelId: signal.intelId,
+    intelDigest: digestValue(signal),
+    sourceKind: signal.sourceKind,
+    synthesizedAt,
+    promptDigest
+  }));
+  const behavioralRequirements = dedupeStrings(
+    signals.flatMap((s) => s.desiredCapabilities),
+    30
+  );
+  const constraints = dedupeStrings(
+    signals.flatMap((s) => s.constraints ?? []),
+    15
+  );
+  const acceptanceCriteria = dedupeStrings(
+    [
+      ...behavioralRequirements.map((cap) => `Verified behavior: ${cap}`),
+      ...constraints.map((c) => `Constraint honored: ${c}`)
+    ],
+    30
+  );
+  const summary = options?.summary ?? primary.problemStatement;
+  const targetModule = options?.targetModule ?? signals.find((s) => s.targetModuleHint)?.targetModuleHint ?? "src/feature.js";
+  const primaryRef = provenanceRefs[0];
+  if (!primaryRef) {
+    throw new Error("Missing primary provenance reference.");
+  }
+  const spec = {
+    schemaVersion: "1.0.0",
+    specId: options?.specId ?? normalizeSpecId(primary.intelId),
+    title: options?.title ?? primary.title,
+    summary,
+    behavioralRequirements,
+    acceptanceCriteria,
+    nonGoals: options?.nonGoals ?? [
+      "Do not modify unrelated existing exports or break backwards compatibility",
+      "Do not introduce third-party runtime dependencies"
+    ],
+    targetModule,
+    testContract: [
+      "Deterministic unit tests covering nominal behavior, boundary inputs, and invalid arguments",
+      "All existing repository tests remain passing without relaxation"
+    ],
+    provenanceRef: primaryRef,
+    ...provenanceRefs.length > 1 ? { provenanceRefs } : {}
+  };
+  assertValidSchema("clean-room-spec", spec);
+  const specDecision = evaluateSpecDraft(policy, spec);
+  if (!specDecision.allowed) {
+    throw new Error(
+      `Clean-room spec denied (${specDecision.code}): ${specDecision.reasons.join("; ")}`
+    );
+  }
+  return spec;
+}
+function buildUnsignedHandoffEnvelope(handoff) {
+  return {
+    schemaVersion: handoff.schemaVersion,
+    handoffId: handoff.handoffId,
+    issuedAt: handoff.issuedAt,
+    expiresAt: handoff.expiresAt,
+    policyDigest: handoff.policyDigest,
+    specDigest: handoff.specDigest,
+    keyId: handoff.keyId,
+    algorithm: handoff.algorithm,
+    approval: handoff.approval,
+    spec: handoff.spec
+  };
+}
+function signHandoff(input) {
+  const { spec, approval, policy, privateKeyPem } = input;
+  const approvalDecision = evaluateApproval(policy, approval.actor, approval.actorType, spec);
+  if (!approvalDecision.allowed) {
+    throw new Error(
+      `Approval denied (${approvalDecision.code}): ${approvalDecision.reasons.join("; ")}`
+    );
+  }
+  const ttl = input.ttlSeconds ?? policy.approvals.handoffTtlSeconds;
+  if (!Number.isInteger(ttl) || ttl < 60 || ttl > 86400) {
+    throw new Error(`Invalid handoff TTL: ${ttl} (must be integer between 60 and 86400 seconds)`);
+  }
+  const publicKeyPem = derivePublicKeyPem(privateKeyPem);
+  const keyId = deriveKeyId(publicKeyPem);
+  if (policy.approvals.trustedKeyIds.length > 0 && !policy.approvals.trustedKeyIds.includes(keyId)) {
+    throw new Error(`Signing keyId "${keyId}" is not in policy.approvals.trustedKeyIds`);
+  }
+  const issuedAtMs = input.issuedAt ? Date.parse(input.issuedAt) : Date.now();
+  if (Number.isNaN(issuedAtMs)) {
+    throw new Error("Invalid issuedAt timestamp");
+  }
+  const issuedAt = new Date(issuedAtMs).toISOString();
+  const expiresAt = new Date(issuedAtMs + ttl * 1e3).toISOString();
+  const specDigest = digestValue(spec);
+  const handoffId = input.handoffId ?? `handoff-${spec.specId}-${specDigest.slice(0, 8)}`.slice(0, 64);
+  const unsignedEnvelope = buildUnsignedHandoffEnvelope({
+    schemaVersion: "1.0.0",
+    handoffId,
+    issuedAt,
+    expiresAt,
+    policyDigest: computePolicyDigest(policy),
+    specDigest,
+    keyId,
+    algorithm: "ed25519",
+    approval,
+    spec
+  });
+  const payloadDigest = digestValue(unsignedEnvelope);
+  const signature = sign(
+    null,
+    Buffer.from(canonicalJson(unsignedEnvelope), "utf8"),
+    privateKeyPem
+  ).toString("base64url");
+  const signed = {
+    ...unsignedEnvelope,
+    payloadDigest,
+    signature
+  };
+  assertValidSchema("signed-handoff", signed);
+  return signed;
+}
+
+// packages/handoff/src/verifier.ts
+import { verify } from "node:crypto";
+function verifyHandoff(input) {
+  const schema = validateAgainstSchema("signed-handoff", input.handoff);
+  if (!schema.valid) {
+    return { ok: false, errors: schema.errors };
+  }
+  const handoff = input.handoff;
+  const errors = [];
+  let derivedKeyId;
+  try {
+    derivedKeyId = deriveKeyId(input.publicKeyPem);
+  } catch (err) {
+    return { ok: false, errors: [`Invalid public key: ${err.message}`] };
+  }
+  if (handoff.keyId !== derivedKeyId) {
+    errors.push(`Key ID mismatch: handoff has "${handoff.keyId}", key is "${derivedKeyId}".`);
+  }
+  if (input.trustedKeyIds && input.trustedKeyIds.length > 0 && !input.trustedKeyIds.includes(handoff.keyId)) {
+    errors.push(`Signing key "${handoff.keyId}" is not in trustedKeyIds.`);
+  }
+  if (input.expectedPolicyDigest && handoff.policyDigest !== input.expectedPolicyDigest) {
+    errors.push(
+      `Policy digest mismatch: expected ${input.expectedPolicyDigest}, got ${handoff.policyDigest}.`
+    );
+  }
+  const nowMs = typeof input.now === "number" ? input.now : typeof input.now === "string" ? Date.parse(input.now) : Date.now();
+  const issuedMs = Date.parse(handoff.issuedAt);
+  const expiresMs = Date.parse(handoff.expiresAt);
+  if (Number.isNaN(nowMs) || Number.isNaN(issuedMs) || Number.isNaN(expiresMs)) {
+    errors.push("Invalid timestamp in handoff or verification clock.");
+  } else if (nowMs < issuedMs || nowMs >= expiresMs) {
+    errors.push(
+      `Handoff outside validity window [${handoff.issuedAt}, ${handoff.expiresAt}) at ${new Date(nowMs).toISOString()}.`
+    );
+  }
+  const actualSpecDigest = digestValue(handoff.spec);
+  if (actualSpecDigest !== handoff.specDigest) {
+    errors.push("specDigest mismatch: spec payload was modified.");
+  }
+  const unsignedEnvelope = buildUnsignedHandoffEnvelope(handoff);
+  const actualPayloadDigest = digestValue(unsignedEnvelope);
+  if (actualPayloadDigest !== handoff.payloadDigest) {
+    errors.push("payloadDigest mismatch: handoff envelope was modified.");
+  }
+  let signatureValid = false;
+  try {
+    signatureValid = verify(
+      null,
+      Buffer.from(canonicalJson(unsignedEnvelope), "utf8"),
+      input.publicKeyPem,
+      Buffer.from(handoff.signature, "base64url")
+    );
+  } catch {
+    signatureValid = false;
+  }
+  if (!signatureValid) {
+    errors.push("Ed25519 signature verification failed.");
+  }
+  for (const secret of scanSecrets(handoff.spec)) {
+    errors.push(`Secret (${secret.rule}) found in spec at ${secret.path}`);
+  }
+  for (const taint of scanCleanRoomTaint(handoff.spec)) {
+    errors.push(`Clean-room taint (${taint.rule}) found in spec at ${taint.path}`);
+  }
+  for (const mention of scanDownstreamMentions(handoff.spec, input.trackedSources)) {
+    errors.push(`Downstream competitor mention (${mention.rule}) found in spec at ${mention.path}`);
+  }
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+  return {
+    ok: true,
+    handoffId: handoff.handoffId,
+    keyId: handoff.keyId,
+    specDigest: handoff.specDigest,
+    payloadDigest: handoff.payloadDigest
+  };
+}
+
+// packages/provenance/src/ledger.ts
+import { sign as sign2, verify as verify2 } from "node:crypto";
+import { appendFileSync, existsSync as existsSync2, mkdirSync, readFileSync as readFileSync3 } from "node:fs";
+import { dirname } from "node:path";
+function entryHashInput(entry) {
+  return {
+    schemaVersion: entry.schemaVersion,
+    seq: entry.seq,
+    runId: entry.runId,
+    stage: entry.stage,
+    outcome: entry.outcome,
+    actor: entry.actor,
+    timestamp: entry.timestamp,
+    policyDigest: entry.policyDigest,
+    inputDigests: entry.inputDigests,
+    outputDigest: entry.outputDigest,
+    prevHash: entry.prevHash,
+    ...entry.metadata !== void 0 ? { metadata: entry.metadata } : {}
+  };
+}
+function verifyLedger(entries, publicKeysByKeyId) {
+  const errors = [];
+  let expectedPrevHash = ZERO_SHA256;
+  const lookupKey = (keyId) => {
+    if (!publicKeysByKeyId) return void 0;
+    if ("get" in publicKeysByKeyId && typeof publicKeysByKeyId.get === "function") {
+      return publicKeysByKeyId.get(keyId);
+    }
+    return publicKeysByKeyId[keyId];
+  };
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!entry) continue;
+    const schema = validateAgainstSchema("provenance-entry", entry);
+    if (!schema.valid) {
+      errors.push(`Entry index ${i}: ${schema.errors.join("; ")}`);
+      continue;
+    }
+    const expectedSeq = i + 1;
+    if (entry.seq !== expectedSeq) {
+      errors.push(`Entry ${i}: expected seq ${expectedSeq}, got ${entry.seq}.`);
+    }
+    if (entry.prevHash !== expectedPrevHash) {
+      errors.push(
+        `Entry seq ${entry.seq}: prevHash mismatch (expected ${expectedPrevHash}, got ${entry.prevHash}).`
+      );
+    }
+    const recomputed = digestValue(entryHashInput(entry));
+    if (recomputed !== entry.entryHash) {
+      errors.push(
+        `Entry seq ${entry.seq}: entryHash mismatch (expected ${recomputed}, got ${entry.entryHash}).`
+      );
+    }
+    if (entry.signature !== void 0 || entry.keyId !== void 0) {
+      if (!entry.signature || !entry.keyId) {
+        errors.push(`Entry seq ${entry.seq}: signature and keyId must both be present.`);
+      } else if (publicKeysByKeyId) {
+        const pubPem = lookupKey(entry.keyId);
+        if (!pubPem) {
+          errors.push(`Entry seq ${entry.seq}: unknown signing keyId "${entry.keyId}".`);
+        } else {
+          let sigOk = false;
+          try {
+            sigOk = verify2(
+              null,
+              Buffer.from(entry.entryHash, "utf8"),
+              pubPem,
+              Buffer.from(entry.signature, "base64url")
+            );
+          } catch {
+            sigOk = false;
+          }
+          if (!sigOk) {
+            errors.push(`Entry seq ${entry.seq}: Ed25519 signature verification failed.`);
+          }
+        }
+      }
+    }
+    expectedPrevHash = entry.entryHash;
+  }
+  return { valid: errors.length === 0, errors };
+}
+function loadProvenanceJsonl(filePath) {
+  if (!existsSync2(filePath)) return [];
+  const raw = readFileSync3(filePath, "utf8");
+  const lines = raw.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+  return lines.map((line) => JSON.parse(line));
+}
+var ProvenanceLedger = class {
+  filePath;
+  entries;
+  constructor(options) {
+    this.filePath = options?.filePath;
+    this.entries = this.filePath ? loadProvenanceJsonl(this.filePath) : [];
+    const check = verifyLedger(this.entries);
+    if (!check.valid) {
+      throw new Error(`Corrupted provenance ledger: ${check.errors.join("; ")}`);
+    }
+  }
+  append(input) {
+    const seq = this.entries.length + 1;
+    const prev = this.entries[this.entries.length - 1];
+    const prevHash = prev ? prev.entryHash : ZERO_SHA256;
+    const base = entryHashInput({
+      schemaVersion: "1.0.0",
+      seq,
+      runId: input.runId,
+      stage: input.stage,
+      outcome: input.outcome,
+      actor: input.actor,
+      timestamp: input.timestamp ?? (/* @__PURE__ */ new Date()).toISOString(),
+      policyDigest: input.policyDigest,
+      inputDigests: input.inputDigests,
+      outputDigest: input.outputDigest,
+      prevHash,
+      metadata: input.metadata
+    });
+    const entryHash = digestValue(base);
+    let keyId;
+    let signature;
+    if (input.signingKeyPem) {
+      keyId = deriveKeyId(derivePublicKeyPem(input.signingKeyPem));
+      signature = sign2(null, Buffer.from(entryHash, "utf8"), input.signingKeyPem).toString(
+        "base64url"
+      );
+    }
+    const entry = {
+      ...base,
+      entryHash,
+      ...keyId !== void 0 ? { keyId } : {},
+      ...signature !== void 0 ? { signature } : {}
+    };
+    assertValidSchema("provenance-entry", entry);
+    if (this.filePath) {
+      mkdirSync(dirname(this.filePath), { recursive: true });
+      appendFileSync(this.filePath, `${JSON.stringify(entry)}
+`, "utf8");
+    }
+    this.entries.push(entry);
+    return entry;
+  }
+  all() {
+    return this.entries;
+  }
+  queryByRunId(runId) {
+    return this.entries.filter((entry) => entry.runId === runId);
+  }
+  headHash() {
+    const last = this.entries[this.entries.length - 1];
+    return last ? last.entryHash : ZERO_SHA256;
+  }
+  verify(publicKeysByKeyId) {
+    return verifyLedger(this.entries, publicKeysByKeyId);
+  }
+};
+
+// packages/provenance/src/manifest.ts
+function buildProvenanceManifest(entries, runId) {
+  const runEntries = entries.filter((entry) => entry.runId === runId);
+  const last = runEntries[runEntries.length - 1];
+  const headHash = last ? last.entryHash : ZERO_SHA256;
+  const policyDigest = runEntries[0]?.policyDigest ?? ZERO_SHA256;
+  const rows = runEntries.map(
+    (entry) => `| ${entry.seq} | \`${entry.stage}\` | ${entry.outcome} | \`${sanitizeForDisplay(entry.actor)}\` | \`${entry.outputDigest.slice(0, 12)}\` | \`${entry.entryHash.slice(0, 12)}\` |`
+  );
+  const markdown = [
+    "### Provenance & Clean-Room Attestation",
+    "",
+    `- **Run ID:** \`${sanitizeForDisplay(runId)}\``,
+    `- **Policy Digest:** \`${policyDigest.slice(0, 16)}\``,
+    `- **Ledger Head Hash:** \`${headHash.slice(0, 16)}\``,
+    "",
+    "| Seq | Stage | Outcome | Actor | Output Digest | Entry Hash |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...rows
+  ].join("\n");
+  return {
+    runId,
+    entryCount: runEntries.length,
+    headHash,
+    policyDigest,
+    stages: runEntries.map((entry) => ({
+      seq: entry.seq,
+      stage: entry.stage,
+      outcome: entry.outcome,
+      actor: entry.actor,
+      outputDigest: entry.outputDigest,
+      entryHash: entry.entryHash,
+      timestamp: entry.timestamp
+    })),
+    markdown
+  };
+}
+
+// packages/runner/src/pipeline.ts
+import { randomBytes } from "node:crypto";
+
+// packages/agents/src/contract.ts
+import { existsSync as existsSync3, readFileSync as readFileSync4 } from "node:fs";
+import { join as join2 } from "node:path";
+var FALLBACK_ENGINEER_PROMPT = "Zone B Independent Feature Engineer: implement strictly from the signed CleanRoomSpec and target workspace conventions with unit tests and zero protected path edits.";
+function loadAgentPrompt(filename = "feature-engineer.md") {
+  const candidates = [
+    new URL(`../../../prompts/${filename}`, import.meta.url),
+    new URL(`../../prompts/${filename}`, import.meta.url),
+    new URL(`../prompts/${filename}`, import.meta.url),
+    join2(process.cwd(), "prompts", filename)
+  ];
+  for (const candidate of candidates) {
+    if (existsSync3(candidate)) {
+      const text = readFileSync4(candidate, "utf8");
+      return { text, digest: sha256Hex(text) };
+    }
+  }
+  return {
+    text: FALLBACK_ENGINEER_PROMPT,
+    digest: sha256Hex(FALLBACK_ENGINEER_PROMPT)
+  };
+}
+
+// packages/agents/src/cli-runner.ts
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+var execFileAsync = promisify(execFile);
+
+// packages/agents/src/registry.ts
+var AgentRegistry = class {
+  adapters = /* @__PURE__ */ new Map();
+  register(adapter) {
+    this.adapters.set(adapter.provider, adapter);
+  }
+  get(provider) {
+    const adapter = this.adapters.get(provider);
+    if (!adapter) {
+      throw new Error(`No coding agent adapter registered for provider "${provider}".`);
+    }
+    return adapter;
+  }
+  listProviders() {
+    return [...this.adapters.keys()];
+  }
+  async execute(provider, request) {
+    const adapter = this.get(provider);
+    const estimatedCostUsd = adapter.estimateCostUsd(request);
+    const decision = evaluateAgentRun(request.policy, {
+      provider: adapter.provider,
+      isPaid: adapter.isPaid,
+      requiresExternalCli: adapter.requiresExternalCli,
+      cliBinary: adapter.cliBinary,
+      estimatedCostUsd
+    });
+    if (!decision.allowed) {
+      throw new Error(`Agent execution denied (${decision.code}): ${decision.reasons.join("; ")}`);
+    }
+    const result = await adapter.execute(request);
+    assertValidSchema("agent-result", result);
+    if (result.handoffId !== request.handoff.handoffId) {
+      throw new Error("AgentResult handoffId mismatch.");
+    }
+    if (result.specDigest !== request.handoff.specDigest) {
+      throw new Error("AgentResult specDigest mismatch.");
+    }
+    if (result.provider !== adapter.provider) {
+      throw new Error("AgentResult provider mismatch.");
+    }
+    return result;
+  }
+};
+
+// packages/agents/src/synthetic.ts
+import { existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync5, writeFileSync } from "node:fs";
+import { dirname as dirname2, join as join3, resolve } from "node:path";
+function safeWorkspaceTarget(workspacePath, relativePath) {
+  if (isProtectedPath(relativePath)) {
+    throw new Error(`Refusing protected target path "${relativePath}".`);
+  }
+  const absRoot = resolve(workspacePath);
+  const absTarget = resolve(absRoot, relativePath);
+  if (!absTarget.startsWith(`${absRoot}/`)) {
+    throw new Error(`Target path escapes workspace: "${relativePath}".`);
+  }
+  return absTarget;
+}
+var RATE_LIMIT_MODULE_SOURCE = `/**
+ * Formats standardized HTTP RateLimit and Retry-After response headers
+ * from validated integer quota parameters.
+ *
+ * @param {{ limit: number; remaining: number; resetSeconds: number }} quota
+ * @returns {Record<string, string>}
+ */
+export function buildRateLimitHeaders(quota) {
+  if (!quota || typeof quota !== "object" || Array.isArray(quota)) {
+    throw new TypeError("quota must be a plain object");
+  }
+  const { limit, remaining, resetSeconds } = quota;
+  if (!Number.isInteger(limit) || limit < 0) {
+    throw new RangeError("limit must be a non-negative integer");
+  }
+  if (!Number.isInteger(remaining) || remaining < 0 || remaining > limit) {
+    throw new RangeError("remaining must be an integer between 0 and limit");
+  }
+  if (!Number.isInteger(resetSeconds) || resetSeconds < 0) {
+    throw new RangeError("resetSeconds must be a non-negative integer");
+  }
+
+  /** @type {Record<string, string>} */
+  const headers = {
+    "ratelimit-limit": String(limit),
+    "ratelimit-remaining": String(remaining),
+    "ratelimit-reset": String(resetSeconds),
+  };
+
+  if (remaining === 0) {
+    headers["retry-after"] = String(resetSeconds);
+  }
+
+  return Object.freeze(headers);
+}
+`;
+var RATE_LIMIT_TEST_SOURCE = `import assert from "node:assert/strict";
+import test from "node:test";
+import { buildRateLimitHeaders } from "../src/index.js";
+
+test("buildRateLimitHeaders emits standardized headers when quota remains", () => {
+  const headers = buildRateLimitHeaders({ limit: 100, remaining: 42, resetSeconds: 30 });
+  assert.deepEqual(headers, {
+    "ratelimit-limit": "100",
+    "ratelimit-remaining": "42",
+    "ratelimit-reset": "30",
+  });
+  assert.equal("retry-after" in headers, false);
+  assert.equal(Object.isFrozen(headers), true);
+});
+
+test("buildRateLimitHeaders adds Retry-After when remaining reaches zero", () => {
+  const headers = buildRateLimitHeaders({ limit: 60, remaining: 0, resetSeconds: 17 });
+  assert.deepEqual(headers, {
+    "ratelimit-limit": "60",
+    "ratelimit-remaining": "0",
+    "ratelimit-reset": "17",
+    "retry-after": "17",
+  });
+});
+
+test("buildRateLimitHeaders validates non-negative integers and bounds", () => {
+  assert.throws(() => buildRateLimitHeaders(null), TypeError);
+  assert.throws(() => buildRateLimitHeaders({ limit: -1, remaining: 0, resetSeconds: 5 }), RangeError);
+  assert.throws(() => buildRateLimitHeaders({ limit: 10, remaining: 11, resetSeconds: 5 }), RangeError);
+  assert.throws(() => buildRateLimitHeaders({ limit: 10, remaining: 1, resetSeconds: 1.5 }), RangeError);
+});
+`;
+var TOOL_APPROVAL_MODULE_SOURCE = `/**
+ * Manages request-scoped tool authorization decisions without leaking permissions
+ * across distinct request IDs or tool names.
+ */
+export function createRequestApprovalStore() {
+  /** @type {Map<string, Map<string, "allow-for-request" | "deny">>} */
+  const store = new Map();
+
+  function assertNonEmptyString(value, label) {
+    if (typeof value !== "string" || value.trim().length === 0) {
+      throw new TypeError(\`\${label} must be a non-empty string\`);
+    }
+    return value.trim();
+  }
+
+  function setDecision(requestId, toolName, decision) {
+    const reqKey = assertNonEmptyString(requestId, "requestId");
+    const toolKey = assertNonEmptyString(toolName, "toolName");
+    let entries = store.get(reqKey);
+    if (!entries) {
+      entries = new Map();
+      store.set(reqKey, entries);
+    }
+    entries.set(toolKey, decision);
+  }
+
+  return {
+    allowForRequest(requestId, toolName) {
+      setDecision(requestId, toolName, "allow-for-request");
+    },
+
+    denyForRequest(requestId, toolName) {
+      setDecision(requestId, toolName, "deny");
+    },
+
+    checkApproval(requestId, toolName) {
+      const reqKey = assertNonEmptyString(requestId, "requestId");
+      const toolKey = assertNonEmptyString(toolName, "toolName");
+      return store.get(reqKey)?.get(toolKey) ?? "ask";
+    },
+
+    clearRequest(requestId) {
+      const reqKey = assertNonEmptyString(requestId, "requestId");
+      store.delete(reqKey);
+    },
+  };
+}
+`;
+var TOOL_APPROVAL_TEST_SOURCE = `import assert from "node:assert/strict";
+import test from "node:test";
+import { createRequestApprovalStore } from "../src/index.js";
+
+test("createRequestApprovalStore defaults to ask and scopes grants per request and tool", () => {
+  const approvals = createRequestApprovalStore();
+  assert.equal(approvals.checkApproval("req-1", "fs.write"), "ask");
+
+  approvals.allowForRequest("req-1", "fs.write");
+  assert.equal(approvals.checkApproval("req-1", "fs.write"), "allow-for-request");
+  assert.equal(approvals.checkApproval("req-1", "net.fetch"), "ask");
+  assert.equal(approvals.checkApproval("req-2", "fs.write"), "ask");
+});
+
+test("createRequestApprovalStore supports deny overrides and request cleanup", () => {
+  const approvals = createRequestApprovalStore();
+  approvals.allowForRequest("req-9", "shell.exec");
+  approvals.denyForRequest("req-9", "shell.exec");
+  assert.equal(approvals.checkApproval("req-9", "shell.exec"), "deny");
+
+  approvals.clearRequest("req-9");
+  assert.equal(approvals.checkApproval("req-9", "shell.exec"), "ask");
+});
+
+test("createRequestApprovalStore rejects invalid identifiers", () => {
+  const approvals = createRequestApprovalStore();
+  assert.throws(() => approvals.allowForRequest("", "fs.write"), TypeError);
+  assert.throws(() => approvals.checkApproval("req-1", "   "), TypeError);
+  assert.throws(() => approvals.clearRequest(null), TypeError);
+});
+`;
+var SCHEDULE_STORE_MODULE_SOURCE = `/**
+ * Manages named scheduled workflow entries with strict 5-field cron validation.
+ */
+export function createScheduleStore() {
+  /** @type {Map<string, { id: string; name: string; cron: string; task: string; enabled: boolean }>} */
+  const entries = new Map();
+  const CRON_FIELD_RE = /^[\\w*/,?-]+$/;
+
+  function assertNonEmptyString(value, label) {
+    if (typeof value !== "string" || value.trim().length === 0) {
+      throw new TypeError(\`\${label} must be a non-empty string\`);
+    }
+    return value.trim();
+  }
+
+  function validateCron(expr) {
+    const cleaned = assertNonEmptyString(expr, "cron");
+    const fields = cleaned.split(/\\s+/);
+    if (fields.length !== 5 || fields.some((field) => !CRON_FIELD_RE.test(field))) {
+      throw new RangeError("cron must contain 5 whitespace-separated cron fields");
+    }
+    return fields.join(" ");
+  }
+
+  function cloneEntry(entry) {
+    return Object.freeze({ ...entry });
+  }
+
+  return {
+    register(input) {
+      if (!input || typeof input !== "object" || Array.isArray(input)) {
+        throw new TypeError("schedule entry must be an object");
+      }
+      const id = assertNonEmptyString(input.id, "id");
+      const name = assertNonEmptyString(input.name, "name");
+      const cron = validateCron(input.cron);
+      const task = assertNonEmptyString(input.task, "task");
+      const enabled = input.enabled === undefined ? true : Boolean(input.enabled);
+      const record = { id, name, cron, task, enabled };
+      entries.set(id, record);
+      return cloneEntry(record);
+    },
+
+    get(id) {
+      const key = assertNonEmptyString(id, "id");
+      const found = entries.get(key);
+      return found ? cloneEntry(found) : null;
+    },
+
+    list() {
+      return [...entries.values()].map(cloneEntry);
+    },
+
+    setEnabled(id, enabled) {
+      const key = assertNonEmptyString(id, "id");
+      const existing = entries.get(key);
+      if (!existing) return false;
+      entries.set(key, { ...existing, enabled: Boolean(enabled) });
+      return true;
+    },
+
+    remove(id) {
+      const key = assertNonEmptyString(id, "id");
+      return entries.delete(key);
+    },
+  };
+}
+`;
+var SCHEDULE_STORE_TEST_SOURCE = `import assert from "node:assert/strict";
+import test from "node:test";
+import { createScheduleStore } from "../src/index.js";
+
+test("createScheduleStore registers, lists, toggles, and removes immutable entries", () => {
+  const store = createScheduleStore();
+  const created = store.register({
+    id: "nightly-sync",
+    name: "Nightly summary",
+    cron: "0 2 * * *",
+    task: "summarize",
+  });
+  assert.equal(created.enabled, true);
+  assert.equal(Object.isFrozen(created), true);
+
+  assert.equal(store.setEnabled("nightly-sync", false), true);
+  assert.equal(store.get("nightly-sync")?.enabled, false);
+  assert.equal(store.list().length, 1);
+
+  assert.equal(store.remove("nightly-sync"), true);
+  assert.equal(store.get("nightly-sync"), null);
+  assert.equal(store.setEnabled("missing", true), false);
+});
+
+test("createScheduleStore rejects invalid cron expressions and identifiers", () => {
+  const store = createScheduleStore();
+  assert.throws(
+    () => store.register({ id: "bad", name: "Bad", cron: "* * *", task: "noop" }),
+    RangeError,
+  );
+  assert.throws(
+    () => store.register({ id: "", name: "Bad", cron: "0 * * * *", task: "noop" }),
+    TypeError,
+  );
+});
+`;
+var CONTEXT_MONITOR_MODULE_SOURCE = `/**
+ * Tracks cumulative session token usage and determines compaction thresholds.
+ * @param {{ maxTokens: number; warnRatio?: number; compactRatio?: number }} config
+ */
+export function createContextMonitor(config) {
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    throw new TypeError("config must be a plain object");
+  }
+  const { maxTokens, warnRatio = 0.75, compactRatio = 0.9 } = config;
+  if (!Number.isInteger(maxTokens) || maxTokens <= 0) {
+    throw new RangeError("maxTokens must be a positive integer");
+  }
+  if (
+    typeof warnRatio !== "number" ||
+    typeof compactRatio !== "number" ||
+    !Number.isFinite(warnRatio) ||
+    !Number.isFinite(compactRatio) ||
+    warnRatio <= 0 ||
+    compactRatio <= warnRatio ||
+    compactRatio > 1
+  ) {
+    throw new RangeError("ratios must satisfy 0 < warnRatio < compactRatio <= 1");
+  }
+
+  let usedTokens = 0;
+
+  function computeStatus() {
+    const ratio = usedTokens / maxTokens;
+    const state =
+      ratio >= compactRatio ? "compact_required" : ratio >= warnRatio ? "warn" : "ok";
+    return Object.freeze({
+      usedTokens,
+      maxTokens,
+      ratio,
+      state,
+    });
+  }
+
+  return {
+    recordUsage(tokens) {
+      if (!Number.isInteger(tokens) || tokens < 0) {
+        throw new RangeError("tokens must be a non-negative integer");
+      }
+      usedTokens += tokens;
+      return computeStatus();
+    },
+
+    getStatus() {
+      return computeStatus();
+    },
+
+    markCompacted(newUsedTokens) {
+      if (!Number.isInteger(newUsedTokens) || newUsedTokens < 0 || newUsedTokens > maxTokens) {
+        throw new RangeError("newUsedTokens must be an integer between 0 and maxTokens");
+      }
+      usedTokens = newUsedTokens;
+      return computeStatus();
+    },
+
+    reset() {
+      usedTokens = 0;
+      return computeStatus();
+    },
+  };
+}
+`;
+var CONTEXT_MONITOR_TEST_SOURCE = `import assert from "node:assert/strict";
+import test from "node:test";
+import { createContextMonitor } from "../src/index.js";
+
+test("createContextMonitor transitions across ok, warn, compact_required, and markCompacted", () => {
+  const monitor = createContextMonitor({ maxTokens: 1000, warnRatio: 0.7, compactRatio: 0.9 });
+  assert.equal(monitor.getStatus().state, "ok");
+
+  assert.equal(monitor.recordUsage(700).state, "warn");
+  assert.equal(monitor.recordUsage(200).state, "compact_required");
+  assert.equal(monitor.markCompacted(250).state, "ok");
+  assert.equal(monitor.reset().usedTokens, 0);
+});
+
+test("createContextMonitor validates config and usage bounds", () => {
+  assert.throws(() => createContextMonitor(null), TypeError);
+  assert.throws(() => createContextMonitor({ maxTokens: 0 }), RangeError);
+  assert.throws(
+    () => createContextMonitor({ maxTokens: 100, warnRatio: 0.9, compactRatio: 0.8 }),
+    RangeError,
+  );
+  const monitor = createContextMonitor({ maxTokens: 500 });
+  assert.throws(() => monitor.recordUsage(-5), RangeError);
+});
+`;
+var PROVIDER_REGISTRY_MODULE_SOURCE = `/**
+ * Manages safe model endpoint registrations permitting only HTTPS or localhost HTTP.
+ */
+export function createProviderRegistry() {
+  /** @type {Map<string, { id: string; baseUrl: string; model: string; localOnly: boolean }>} */
+  const providers = new Map();
+  const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+  function assertNonEmptyString(value, label) {
+    if (typeof value !== "string" || value.trim().length === 0) {
+      throw new TypeError(\`\${label} must be a non-empty string\`);
+    }
+    return value.trim();
+  }
+
+  function validateEndpointUrl(rawUrl) {
+    const text = assertNonEmptyString(rawUrl, "baseUrl");
+    let parsed;
+    try {
+      parsed = new URL(text);
+    } catch {
+      throw new TypeError("baseUrl must be a valid URL");
+    }
+    if (parsed.username || parsed.password) {
+      throw new TypeError("baseUrl must not embed credentials");
+    }
+    if (parsed.protocol === "https:") {
+      return parsed.toString().replace(/\\/+$/, "");
+    }
+    if (parsed.protocol === "http:" && LOCAL_HOSTS.has(parsed.hostname)) {
+      return parsed.toString().replace(/\\/+$/, "");
+    }
+    throw new TypeError("baseUrl must use https:// or http://localhost / http://127.0.0.1");
+  }
+
+  function cloneProvider(entry) {
+    return Object.freeze({ ...entry });
+  }
+
+  return {
+    register(input) {
+      if (!input || typeof input !== "object" || Array.isArray(input)) {
+        throw new TypeError("provider config must be an object");
+      }
+      const id = assertNonEmptyString(input.id, "id");
+      const baseUrl = validateEndpointUrl(input.baseUrl);
+      const model = assertNonEmptyString(input.model, "model");
+      const localOnly = Boolean(input.localOnly);
+      const entry = { id, baseUrl, model, localOnly };
+      providers.set(id, entry);
+      return cloneProvider(entry);
+    },
+
+    get(id) {
+      const key = assertNonEmptyString(id, "id");
+      const found = providers.get(key);
+      return found ? cloneProvider(found) : null;
+    },
+
+    list() {
+      return [...providers.values()].map(cloneProvider);
+    },
+
+    remove(id) {
+      const key = assertNonEmptyString(id, "id");
+      return providers.delete(key);
+    },
+  };
+}
+`;
+var PROVIDER_REGISTRY_TEST_SOURCE = `import assert from "node:assert/strict";
+import test from "node:test";
+import { createProviderRegistry } from "../src/index.js";
+
+test("createProviderRegistry accepts https and localhost endpoints and rejects insecure remote http", () => {
+  const registry = createProviderRegistry();
+  const local = registry.register({
+    id: "local-lm",
+    baseUrl: "http://127.0.0.1:11434/v1/",
+    model: "local-model",
+    localOnly: true,
+  });
+  assert.equal(local.baseUrl, "http://127.0.0.1:11434/v1");
+  assert.equal(Object.isFrozen(local), true);
+
+  registry.register({
+    id: "hosted-compat",
+    baseUrl: "https://api.example.com/v1",
+    model: "compat-v1",
+  });
+  assert.equal(registry.list().length, 2);
+  assert.equal(registry.get("hosted-compat")?.localOnly, false);
+  assert.equal(registry.remove("local-lm"), true);
+  assert.equal(registry.get("local-lm"), null);
+
+  assert.throws(
+    () =>
+      registry.register({
+        id: "insecure",
+        baseUrl: "http://remote.example.com/v1",
+        model: "x",
+      }),
+    TypeError,
+  );
+  const credentialUrl = new URL("https://api.example.com/v1");
+  credentialUrl.username = "demo";
+  credentialUrl.password = "demo";
+  assert.throws(
+    () =>
+      registry.register({
+        id: "creds",
+        baseUrl: credentialUrl.toString(),
+        model: "x",
+      }),
+    TypeError,
+  );
+});
+`;
+var EVENT_ROUTINE_BUS_MODULE_SOURCE = `/**
+ * Dispatches domain events to registered routine handlers with recursion depth guards,
+ * per-subscriber failure isolation, and a bounded dispatch audit log.
+ *
+ * @param {{ maxDepth?: number; maxAuditEntries?: number }} [options]
+ */
+export function createEventRoutineBus(options = {}) {
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+  const { maxDepth = 4, maxAuditEntries = 200 } = options;
+  if (!Number.isInteger(maxDepth) || maxDepth < 1) {
+    throw new RangeError("maxDepth must be a positive integer");
+  }
+  if (!Number.isInteger(maxAuditEntries) || maxAuditEntries < 1) {
+    throw new RangeError("maxAuditEntries must be a positive integer");
+  }
+
+  /** @type {Map<string, Map<string, (payload: unknown, ctx: { eventType: string; routineId: string; depth: number }) => unknown>>} */
+  const subscriptions = new Map();
+  /** @type {Array<{ eventType: string; depth: number; dispatched: number; failed: number; emittedAt: string }>} */
+  const audit = [];
+  let activeDepth = 0;
+
+  function assertNonEmptyString(value, label) {
+    if (typeof value !== "string" || value.trim().length === 0) {
+      throw new TypeError(\`\${label} must be a non-empty string\`);
+    }
+    return value.trim();
+  }
+
+  function recordAudit(entry) {
+    audit.push(Object.freeze(entry));
+    while (audit.length > maxAuditEntries) {
+      audit.shift();
+    }
+  }
+
+  return {
+    subscribe(eventType, routineId, handler) {
+      const eventKey = assertNonEmptyString(eventType, "eventType");
+      const routineKey = assertNonEmptyString(routineId, "routineId");
+      if (typeof handler !== "function") {
+        throw new TypeError("handler must be a function");
+      }
+      let routines = subscriptions.get(eventKey);
+      if (!routines) {
+        routines = new Map();
+        subscriptions.set(eventKey, routines);
+      }
+      routines.set(routineKey, handler);
+      return () => {
+        const current = subscriptions.get(eventKey);
+        if (!current) return false;
+        const removed = current.delete(routineKey);
+        if (current.size === 0) {
+          subscriptions.delete(eventKey);
+        }
+        return removed;
+      };
+    },
+
+    unsubscribe(eventType, routineId) {
+      const eventKey = assertNonEmptyString(eventType, "eventType");
+      const routineKey = assertNonEmptyString(routineId, "routineId");
+      const routines = subscriptions.get(eventKey);
+      if (!routines) return false;
+      const removed = routines.delete(routineKey);
+      if (routines.size === 0) {
+        subscriptions.delete(eventKey);
+      }
+      return removed;
+    },
+
+    emit(eventType, payload = undefined, emitOptions = {}) {
+      const eventKey = assertNonEmptyString(eventType, "eventType");
+      if (!emitOptions || typeof emitOptions !== "object" || Array.isArray(emitOptions)) {
+        throw new TypeError("emitOptions must be a plain object");
+      }
+      const depth =
+        emitOptions.depth !== undefined ? emitOptions.depth : activeDepth + 1;
+      if (!Number.isInteger(depth) || depth < 1) {
+        throw new RangeError("depth must be a positive integer");
+      }
+      if (depth > maxDepth) {
+        throw new RangeError(\`Routine dispatch depth \${depth} exceeds maxDepth (\${maxDepth})\`);
+      }
+
+      const routines = subscriptions.get(eventKey);
+      const snapshot = routines ? [...routines.entries()] : [];
+      /** @type {Array<{ routineId: string; status: "fulfilled" | "rejected"; value?: unknown; reason?: string }>} */
+      const results = [];
+      let failed = 0;
+
+      const prevDepth = activeDepth;
+      activeDepth = depth;
+      try {
+        for (const [routineId, handler] of snapshot) {
+          try {
+            const value = handler(payload, Object.freeze({ eventType: eventKey, routineId, depth }));
+            results.push(Object.freeze({ routineId, status: "fulfilled", value }));
+          } catch (error) {
+            failed += 1;
+            const reason = error instanceof Error ? error.message : String(error);
+            results.push(Object.freeze({ routineId, status: "rejected", reason }));
+          }
+        }
+      } finally {
+        activeDepth = prevDepth;
+      }
+
+      recordAudit({
+        eventType: eventKey,
+        depth,
+        dispatched: snapshot.length,
+        failed,
+        emittedAt: new Date().toISOString(),
+      });
+
+      return Object.freeze({
+        eventType: eventKey,
+        depth,
+        dispatched: snapshot.length,
+        failed,
+        results: Object.freeze(results),
+      });
+    },
+
+    listSubscriptions() {
+      const list = [];
+      for (const [eventType, routines] of subscriptions.entries()) {
+        for (const routineId of routines.keys()) {
+          list.push(Object.freeze({ eventType, routineId }));
+        }
+      }
+      return Object.freeze(list);
+    },
+
+    auditLog() {
+      return Object.freeze([...audit]);
+    },
+  };
+}
+`;
+var EVENT_ROUTINE_BUS_TEST_SOURCE = `import assert from "node:assert/strict";
+import test from "node:test";
+import { createEventRoutineBus } from "../src/index.js";
+
+test("createEventRoutineBus fans out events, isolates errors, and unsubscribes", () => {
+  const bus = createEventRoutineBus({ maxAuditEntries: 2 });
+  const seen = [];
+
+  const offFirst = bus.subscribe("task.completed", "notifier", (payload) => {
+    seen.push(payload.id);
+    return "notified";
+  });
+  bus.subscribe("task.completed", "failing-hook", () => {
+    throw new Error("downstream hook timeout");
+  });
+  bus.subscribe("task.completed", "archiver", (payload) => {
+    seen.push(\`archived:\${payload.id}\`);
+    return "archived";
+  });
+
+  const summary = bus.emit("task.completed", { id: "job-7" });
+  assert.equal(summary.dispatched, 3);
+  assert.equal(summary.failed, 1);
+  assert.equal(summary.depth, 1);
+  assert.deepEqual(seen, ["job-7", "archived:job-7"]);
+  assert.equal(Object.isFrozen(summary), true);
+
+  assert.equal(offFirst(), true);
+  assert.equal(offFirst(), false);
+  assert.equal(bus.unsubscribe("task.completed", "archiver"), true);
+  assert.equal(bus.listSubscriptions().length, 1);
+
+  bus.emit("task.completed", { id: "job-8" });
+  bus.emit("task.completed", { id: "job-9" });
+  assert.equal(bus.auditLog().length, 2);
+});
+
+test("createEventRoutineBus blocks recursive routine loops beyond maxDepth", () => {
+  const bus = createEventRoutineBus({ maxDepth: 2 });
+  bus.subscribe("chain.step", "self", (count) => {
+    return bus.emit("chain.step", count + 1);
+  });
+
+  const outcome = bus.emit("chain.step", 1);
+  assert.equal(outcome.failed, 1);
+  assert.match(outcome.results[0].reason, /exceeds maxDepth/);
+
+  assert.throws(() => bus.emit("chain.step", 0, { depth: 3 }), RangeError);
+  assert.throws(() => bus.subscribe("", "id", () => {}), TypeError);
+  assert.throws(() => bus.subscribe("evt", "id", "not-fn"), TypeError);
+});
+`;
+var SCOPED_TOKEN_STORE_MODULE_SOURCE = `import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+
+/**
+ * Manages scoped credentials with SHA-256 hash-only storage, per-account quotas,
+ * expiry enforcement, and atomic rotation.
+ *
+ * @param {{ maxActivePerAccount?: number; prefix?: string; now?: () => number }} [options]
+ */
+export function createScopedTokenStore(options = {}) {
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+  const { maxActivePerAccount = 5, prefix = "lhb_tok_", now = () => Date.now() } = options;
+  if (!Number.isInteger(maxActivePerAccount) || maxActivePerAccount < 1) {
+    throw new RangeError("maxActivePerAccount must be a positive integer");
+  }
+  if (typeof prefix !== "string" || prefix.trim().length === 0) {
+    throw new TypeError("prefix must be a non-empty string");
+  }
+  if (typeof now !== "function") {
+    throw new TypeError("now must be a function");
+  }
+
+  /** @type {Map<string, { tokenId: string; accountId: string; scopes: readonly string[]; label: string; digestHex: string; createdAt: number; expiresAt: number | null; revokedAt: number | null }>} */
+  const records = new Map();
+
+  function assertNonEmptyString(value, label) {
+    if (typeof value !== "string" || value.trim().length === 0) {
+      throw new TypeError(\`\${label} must be a non-empty string\`);
+    }
+    return value.trim();
+  }
+
+  function normalizeScopes(scopes) {
+    if (!Array.isArray(scopes) || scopes.length === 0) {
+      throw new TypeError("scopes must be a non-empty array of strings");
+    }
+    const normalized = new Set();
+    for (const scope of scopes) {
+      normalized.add(assertNonEmptyString(scope, "scope"));
+    }
+    return Object.freeze([...normalized].sort());
+  }
+
+  function hashToken(rawValue) {
+    return createHash("sha256").update(rawValue, "utf8").digest("hex");
+  }
+
+  function isActiveAt(record, timestamp) {
+    if (record.revokedAt !== null) return false;
+    if (record.expiresAt !== null && timestamp >= record.expiresAt) return false;
+    return true;
+  }
+
+  function toPublicMetadata(record) {
+    return Object.freeze({
+      tokenId: record.tokenId,
+      accountId: record.accountId,
+      scopes: record.scopes,
+      label: record.label,
+      createdAt: record.createdAt,
+      expiresAt: record.expiresAt,
+      revokedAt: record.revokedAt,
+    });
+  }
+
+  function createRecord({ accountId, scopes, label, ttlMs, currentTime }) {
+    if (ttlMs !== null && (!Number.isInteger(ttlMs) || ttlMs <= 0)) {
+      throw new RangeError("ttlMs must be null or a positive integer");
+    }
+    const tokenId = \`tok_\${randomBytes(8).toString("hex")}\`;
+    const rawValue = \`\${prefix}\${randomBytes(24).toString("hex")}\`;
+    const record = {
+      tokenId,
+      accountId,
+      scopes,
+      label,
+      digestHex: hashToken(rawValue),
+      createdAt: currentTime,
+      expiresAt: ttlMs === null ? null : currentTime + ttlMs,
+      revokedAt: null,
+    };
+    records.set(tokenId, record);
+    return Object.freeze({
+      token: rawValue,
+      metadata: toPublicMetadata(record),
+    });
+  }
+
+  function activeCountFor(accountId, currentTime) {
+    let count = 0;
+    for (const record of records.values()) {
+      if (record.accountId === accountId && isActiveAt(record, currentTime)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  return {
+    issue(input) {
+      if (!input || typeof input !== "object" || Array.isArray(input)) {
+        throw new TypeError("issue input must be a plain object");
+      }
+      const accountId = assertNonEmptyString(input.accountId, "accountId");
+      const scopes = normalizeScopes(input.scopes);
+      const label = input.label === undefined ? "" : String(input.label).trim();
+      const ttlMs = input.ttlMs === undefined ? null : input.ttlMs;
+      const currentTime = now();
+
+      if (activeCountFor(accountId, currentTime) >= maxActivePerAccount) {
+        throw new RangeError(\`Account "\${accountId}" reached maxActivePerAccount (\${maxActivePerAccount})\`);
+      }
+
+      return createRecord({ accountId, scopes, label, ttlMs, currentTime });
+    },
+
+    verify(rawValue, requiredScope = null) {
+      if (typeof rawValue !== "string" || rawValue.length === 0) {
+        return Object.freeze({ valid: false, reason: "missing_token" });
+      }
+      if (requiredScope !== null && (typeof requiredScope !== "string" || requiredScope.trim().length === 0)) {
+        throw new TypeError("requiredScope must be null or a non-empty string");
+      }
+
+      const candidateBuf = Buffer.from(hashToken(rawValue), "hex");
+      /** @type {typeof records extends Map<string, infer V> ? V | null : never} */
+      let matched = null;
+      for (const record of records.values()) {
+        const storedBuf = Buffer.from(record.digestHex, "hex");
+        if (storedBuf.length === candidateBuf.length && timingSafeEqual(storedBuf, candidateBuf)) {
+          matched = record;
+        }
+      }
+      if (!matched) {
+        return Object.freeze({ valid: false, reason: "unknown_token" });
+      }
+
+      const currentTime = now();
+      if (matched.revokedAt !== null) {
+        return Object.freeze({ valid: false, reason: "revoked" });
+      }
+      if (matched.expiresAt !== null && currentTime >= matched.expiresAt) {
+        return Object.freeze({ valid: false, reason: "expired" });
+      }
+      if (requiredScope !== null && !matched.scopes.includes(requiredScope.trim())) {
+        return Object.freeze({ valid: false, reason: "insufficient_scope" });
+      }
+
+      return Object.freeze({
+        valid: true,
+        metadata: toPublicMetadata(matched),
+      });
+    },
+
+    rotate(tokenId, rotateOptions = {}) {
+      const key = assertNonEmptyString(tokenId, "tokenId");
+      if (!rotateOptions || typeof rotateOptions !== "object" || Array.isArray(rotateOptions)) {
+        throw new TypeError("rotateOptions must be a plain object");
+      }
+      const existing = records.get(key);
+      const currentTime = now();
+      if (!existing || !isActiveAt(existing, currentTime)) {
+        throw new RangeError(\`Cannot rotate inactive or unknown token "\${key}"\`);
+      }
+
+      const ttlMs =
+        rotateOptions.ttlMs !== undefined
+          ? rotateOptions.ttlMs
+          : existing.expiresAt === null
+            ? null
+            : Math.max(1, existing.expiresAt - currentTime);
+
+      existing.revokedAt = currentTime;
+      return createRecord({
+        accountId: existing.accountId,
+        scopes: existing.scopes,
+        label: existing.label,
+        ttlMs,
+        currentTime,
+      });
+    },
+
+    revoke(tokenId) {
+      const key = assertNonEmptyString(tokenId, "tokenId");
+      const existing = records.get(key);
+      if (!existing || existing.revokedAt !== null) return false;
+      existing.revokedAt = now();
+      return true;
+    },
+
+    listAccountTokens(accountId) {
+      const accountKey = assertNonEmptyString(accountId, "accountId");
+      const list = [];
+      for (const record of records.values()) {
+        if (record.accountId === accountKey) {
+          list.push(toPublicMetadata(record));
+        }
+      }
+      return Object.freeze(list);
+    },
+  };
+}
+`;
+var SCOPED_TOKEN_STORE_TEST_SOURCE = `import assert from "node:assert/strict";
+import test from "node:test";
+import { createScopedTokenStore } from "../src/index.js";
+
+test("createScopedTokenStore issues hash-only credentials, checks scopes, and enforces expiry", () => {
+  let clock = 1000;
+  const store = createScopedTokenStore({ maxActivePerAccount: 2, now: () => clock });
+
+  const issued = store.issue({
+    accountId: "acct-alpha",
+    scopes: ["monitor:read", "status:read"],
+    label: "readonly-monitor",
+    ttlMs: 500,
+  });
+  assert.ok(issued.token.startsWith("lhb_tok_"));
+  assert.equal(Object.isFrozen(issued), true);
+  assert.equal("digestHex" in issued.metadata, false);
+
+  const valid = store.verify(issued.token, "monitor:read");
+  assert.equal(valid.valid, true);
+  assert.equal(valid.metadata.label, "readonly-monitor");
+
+  assert.equal(store.verify(issued.token, "admin:write").reason, "insufficient_scope");
+  assert.equal(store.verify("lhb_tok_invalid").reason, "unknown_token");
+
+  const listed = store.listAccountTokens("acct-alpha");
+  assert.equal(listed.length, 1);
+  assert.equal("token" in listed[0], false);
+
+  clock = 1500;
+  assert.equal(store.verify(issued.token).reason, "expired");
+});
+
+test("createScopedTokenStore enforces per-account quotas and rotates atomically at full capacity", () => {
+  let clock = 5000;
+  const store = createScopedTokenStore({ maxActivePerAccount: 1, now: () => clock });
+
+  const first = store.issue({ accountId: "acct-beta", scopes: ["monitor:read"] });
+  assert.throws(
+    () => store.issue({ accountId: "acct-beta", scopes: ["monitor:read"] }),
+    RangeError,
+  );
+
+  clock = 5100;
+  const rotated = store.rotate(first.metadata.tokenId);
+  assert.equal(store.verify(first.token).reason, "revoked");
+  assert.equal(store.verify(rotated.token, "monitor:read").valid, true);
+
+  assert.equal(store.revoke(rotated.metadata.tokenId), true);
+  assert.equal(store.revoke(rotated.metadata.tokenId), false);
+  assert.equal(store.verify(rotated.token).reason, "revoked");
+
+  assert.throws(() => store.issue({ accountId: "", scopes: ["read"] }), TypeError);
+  assert.throws(() => store.issue({ accountId: "acct-beta", scopes: [] }), TypeError);
+});
+`;
+var SYNTHETIC_TEMPLATES = {
+  "src/rate-limit.js": {
+    exportLine: 'export { buildRateLimitHeaders } from "./rate-limit.js";',
+    moduleSource: RATE_LIMIT_MODULE_SOURCE,
+    testPath: "test/rate-limit.test.js",
+    testSource: RATE_LIMIT_TEST_SOURCE
+  },
+  "src/tool-approval.js": {
+    exportLine: 'export { createRequestApprovalStore } from "./tool-approval.js";',
+    moduleSource: TOOL_APPROVAL_MODULE_SOURCE,
+    testPath: "test/tool-approval.test.js",
+    testSource: TOOL_APPROVAL_TEST_SOURCE
+  },
+  "src/schedule-store.js": {
+    exportLine: 'export { createScheduleStore } from "./schedule-store.js";',
+    moduleSource: SCHEDULE_STORE_MODULE_SOURCE,
+    testPath: "test/schedule-store.test.js",
+    testSource: SCHEDULE_STORE_TEST_SOURCE
+  },
+  "src/context-monitor.js": {
+    exportLine: 'export { createContextMonitor } from "./context-monitor.js";',
+    moduleSource: CONTEXT_MONITOR_MODULE_SOURCE,
+    testPath: "test/context-monitor.test.js",
+    testSource: CONTEXT_MONITOR_TEST_SOURCE
+  },
+  "src/provider-registry.js": {
+    exportLine: 'export { createProviderRegistry } from "./provider-registry.js";',
+    moduleSource: PROVIDER_REGISTRY_MODULE_SOURCE,
+    testPath: "test/provider-registry.test.js",
+    testSource: PROVIDER_REGISTRY_TEST_SOURCE
+  },
+  "src/event-routine-bus.js": {
+    exportLine: 'export { createEventRoutineBus } from "./event-routine-bus.js";',
+    moduleSource: EVENT_ROUTINE_BUS_MODULE_SOURCE,
+    testPath: "test/event-routine-bus.test.js",
+    testSource: EVENT_ROUTINE_BUS_TEST_SOURCE
+  },
+  "src/scoped-token-store.js": {
+    exportLine: 'export { createScopedTokenStore } from "./scoped-token-store.js";',
+    moduleSource: SCOPED_TOKEN_STORE_MODULE_SOURCE,
+    testPath: "test/scoped-token-store.test.js",
+    testSource: SCOPED_TOKEN_STORE_TEST_SOURCE
+  }
+};
+var SyntheticCodingAgent = class {
+  provider = "synthetic";
+  model = "synthetic-clean-room-v1";
+  isPaid = false;
+  requiresExternalCli = false;
+  estimateCostUsd() {
+    return 0;
+  }
+  async execute(request) {
+    const start = Date.now();
+    const prompt = loadAgentPrompt("feature-engineer.md");
+    const spec = request.handoff.spec;
+    const changedFiles = [];
+    const resolvedKey = spec.targetModule === "src/rate-limit.js" || spec.title.toLowerCase().includes("ratelimit") ? "src/rate-limit.js" : spec.targetModule;
+    const template = SYNTHETIC_TEMPLATES[resolvedKey];
+    if (template) {
+      const targetRel = spec.targetModule;
+      const targetAbs = safeWorkspaceTarget(request.workspacePath, targetRel);
+      mkdirSync2(dirname2(targetAbs), { recursive: true });
+      writeFileSync(targetAbs, template.moduleSource, "utf8");
+      changedFiles.push(targetRel);
+      const indexRel = "src/index.js";
+      const indexAbs = safeWorkspaceTarget(request.workspacePath, indexRel);
+      if (existsSync4(indexAbs)) {
+        const currentIndex = readFileSync5(indexAbs, "utf8");
+        if (!currentIndex.includes(template.exportLine)) {
+          const updated = `${currentIndex.trimEnd()}
+${template.exportLine}
+`;
+          writeFileSync(indexAbs, updated, "utf8");
+          changedFiles.push(indexRel);
+        }
+      }
+      const testAbs = safeWorkspaceTarget(request.workspacePath, template.testPath);
+      mkdirSync2(dirname2(testAbs), { recursive: true });
+      writeFileSync(testAbs, template.testSource, "utf8");
+      changedFiles.push(template.testPath);
+    } else {
+      const targetRel = spec.targetModule;
+      const targetAbs = safeWorkspaceTarget(request.workspacePath, targetRel);
+      mkdirSync2(dirname2(targetAbs), { recursive: true });
+      const moduleCode = [
+        "/**",
+        ` * Clean-room implementation for ${spec.specId}.`,
+        " * @returns {{ specId: string; status: string; requirements: number }}",
+        " */",
+        "export function describeFeatureContract() {",
+        "  return {",
+        `    specId: ${JSON.stringify(spec.specId)},`,
+        '    status: "implemented",',
+        `    requirements: ${spec.behavioralRequirements.length},`,
+        "  };",
+        "}",
+        ""
+      ].join("\n");
+      writeFileSync(targetAbs, moduleCode, "utf8");
+      changedFiles.push(targetRel);
+      const safeBase = spec.specId.replace(/[^a-z0-9-]/gi, "-");
+      const testRel = join3("test", `${safeBase}.test.js`);
+      const testAbs = safeWorkspaceTarget(request.workspacePath, testRel);
+      mkdirSync2(dirname2(testAbs), { recursive: true });
+      const testCode = [
+        'import assert from "node:assert/strict";',
+        'import test from "node:test";',
+        `import { describeFeatureContract } from "../${targetRel}";`,
+        "",
+        `test("${spec.specId} contract passes", () => {`,
+        "  const info = describeFeatureContract();",
+        `  assert.equal(info.specId, ${JSON.stringify(spec.specId)});`,
+        '  assert.equal(info.status, "implemented");',
+        "});",
+        ""
+      ].join("\n");
+      writeFileSync(testAbs, testCode, "utf8");
+      changedFiles.push(testRel);
+    }
+    const durationMs = Math.max(1, Date.now() - start);
+    return {
+      schemaVersion: "1.0.0",
+      runId: request.runId,
+      handoffId: request.handoff.handoffId,
+      specDigest: request.handoff.specDigest,
+      provider: this.provider,
+      model: this.model,
+      promptDigest: prompt.digest,
+      summary: `Independently implemented ${spec.specId} (${changedFiles.join(", ")}) solely from signed clean-room specification.`,
+      changedFiles,
+      estimatedCostUsd: 0,
+      durationMs,
+      completedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+};
+
+// packages/runner/src/sandbox.ts
+import { execFileSync } from "node:child_process";
+import { cpSync, existsSync as existsSync5, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join as join4 } from "node:path";
+var SAFE_SANDBOX_ENV_KEYS = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "NODE_ENV"];
+function createSanitizedEnv(extra) {
+  const env = {};
+  for (const key of SAFE_SANDBOX_ENV_KEYS) {
+    if (process.env[key] !== void 0) {
+      env[key] = process.env[key];
+    }
+  }
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      env[k] = v;
+    }
+  }
+  return env;
+}
+function safeGit(cwd, args) {
+  return execFileSync(
+    "git",
+    ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
+    {
+      cwd,
+      env: createSanitizedEnv(),
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: 4 * 1024 * 1024
+    }
+  );
+}
+var IsolatedSandbox = class _IsolatedSandbox {
+  rootDir;
+  workspacePath;
+  branchName;
+  baseCommit;
+  constructor(rootDir, workspacePath, branchName, baseCommit) {
+    this.rootDir = rootDir;
+    this.workspacePath = workspacePath;
+    this.branchName = branchName;
+    this.baseCommit = baseCommit;
+  }
+  static create(targetRepoPath, runId) {
+    if (!existsSync5(targetRepoPath)) {
+      throw new Error(`Target repository path does not exist: ${targetRepoPath}`);
+    }
+    const rootDir = mkdtempSync(join4(tmpdir(), "featureracer-sandbox-"));
+    const workspacePath = join4(rootDir, "repo");
+    const branchName = `featureracer/${runId}`;
+    try {
+      if (existsSync5(join4(targetRepoPath, ".git"))) {
+        safeGit(rootDir, ["clone", "--local", "--no-hardlinks", targetRepoPath, workspacePath]);
+        safeGit(workspacePath, ["config", "user.name", "Feature Racer Sandbox"]);
+        safeGit(workspacePath, ["config", "user.email", "sandbox@featureracer.local"]);
+      } else {
+        cpSync(targetRepoPath, workspacePath, { recursive: true });
+        safeGit(workspacePath, ["init", "-b", "main"]);
+        safeGit(workspacePath, ["config", "user.name", "Feature Racer Sandbox"]);
+        safeGit(workspacePath, ["config", "user.email", "sandbox@featureracer.local"]);
+        safeGit(workspacePath, ["add", "."]);
+        safeGit(workspacePath, ["commit", "-m", "chore: baseline snapshot"]);
+      }
+      safeGit(workspacePath, ["checkout", "-b", branchName]);
+      const baseCommit = safeGit(workspacePath, ["rev-parse", "HEAD"]).trim();
+      return new _IsolatedSandbox(rootDir, workspacePath, branchName, baseCommit);
+    } catch (err) {
+      rmSync(rootDir, { recursive: true, force: true });
+      throw err;
+    }
+  }
+  dispose() {
+    rmSync(this.rootDir, { recursive: true, force: true });
+  }
+};
+
+// packages/runner/src/verifier.ts
+import { execFile as execFile2 } from "node:child_process";
+import { existsSync as existsSync6, lstatSync, readFileSync as readFileSync6 } from "node:fs";
+import { resolve as resolve2 } from "node:path";
+import { promisify as promisify2 } from "node:util";
+var execFileAsync2 = promisify2(execFile2);
+function formatAddedFileUnifiedDiff(filePath, content) {
+  if (content.length === 0) {
+    return [
+      `diff --git a/${filePath} b/${filePath}`,
+      "new file mode 100644",
+      "index 0000000..e69de29"
+    ].join("\n");
+  }
+  const hasTrailingNewline = content.endsWith("\n");
+  const lines = (hasTrailingNewline ? content.slice(0, -1) : content).split("\n");
+  const out = [
+    `diff --git a/${filePath} b/${filePath}`,
+    "new file mode 100644",
+    "--- /dev/null",
+    `+++ b/${filePath}`,
+    `@@ -0,0 +1,${lines.length} @@`,
+    ...lines.map((line) => `+${line}`)
+  ];
+  if (!hasTrailingNewline) {
+    out.push("\\ No newline at end of file");
+  }
+  return out.join("\n");
+}
+function parseGitStatusZ(raw) {
+  const tokens = raw.split("\0").filter((token) => token.length > 0);
+  const records = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token || token.length < 4) continue;
+    const xy = token.slice(0, 2);
+    const filePath = token.slice(3);
+    if (xy.startsWith("R") || xy.endsWith("R")) {
+      records.push({ path: filePath, status: "renamed" });
+      i += 1;
+    } else if (xy === "??" || xy.includes("A")) {
+      records.push({ path: filePath, status: "added" });
+    } else if (xy.includes("D")) {
+      records.push({ path: filePath, status: "deleted" });
+    } else {
+      records.push({ path: filePath, status: "modified" });
+    }
+  }
+  return records.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+}
+async function runCheckCommand(workspacePath, command, timeoutMs) {
+  const [binary, ...args] = command;
+  if (!binary) {
+    return {
+      command,
+      exitCode: 1,
+      passed: false,
+      durationMs: 0,
+      outputSnippet: "Empty check command."
+    };
+  }
+  const start = Date.now();
+  try {
+    const { stdout, stderr } = await execFileAsync2(binary, args, {
+      cwd: workspacePath,
+      env: createSanitizedEnv(),
+      timeout: timeoutMs,
+      maxBuffer: 512 * 1024,
+      encoding: "utf8"
+    });
+    const combined = sanitizeForDisplay(`${stdout}
+${stderr}`.trim());
+    return {
+      command,
+      exitCode: 0,
+      passed: true,
+      durationMs: Math.max(1, Date.now() - start),
+      outputSnippet: combined.slice(0, 3900)
+    };
+  } catch (err) {
+    const e = err;
+    const combined = sanitizeForDisplay(
+      `${e.stdout ?? ""}
+${e.stderr ?? ""}
+${e.message ?? ""}`.trim()
+    );
+    return {
+      command,
+      exitCode: typeof e.code === "number" ? e.code : 1,
+      passed: false,
+      durationMs: Math.max(1, Date.now() - start),
+      outputSnippet: combined.slice(0, 3900)
+    };
+  }
+}
+async function verifyWorkspace(input) {
+  const { runId, handoff, workspacePath, policy } = input;
+  const absRoot = resolve2(workspacePath);
+  const statusOutput = safeGit(workspacePath, ["status", "--porcelain=v1", "-z", "-uall"]);
+  const records = parseGitStatusZ(statusOutput);
+  const trackedDiff = safeGit(workspacePath, ["diff", "--no-ext-diff", "--no-textconv", "HEAD"]);
+  const changedFiles = [];
+  const patchReports = [];
+  const digestInputs = [];
+  const extraPatchChunks = [];
+  const violations = [];
+  let totalDiffBytes = Buffer.byteLength(trackedDiff, "utf8");
+  for (const record of records) {
+    if (isProtectedPath(record.path)) {
+      violations.push(`Protected path touched: ${record.path}`);
+      changedFiles.push({ path: record.path, status: record.status, bytes: 0 });
+      patchReports.push({ path: record.path, status: record.status, bytes: 0, addedContent: "" });
+      continue;
+    }
+    const absFile = resolve2(absRoot, record.path);
+    if (!absFile.startsWith(`${absRoot}/`)) {
+      violations.push(`Path escapes workspace: ${record.path}`);
+      continue;
+    }
+    if (record.status === "deleted" || !existsSync6(absFile)) {
+      changedFiles.push({ path: record.path, status: record.status, bytes: 0 });
+      patchReports.push({ path: record.path, status: record.status, bytes: 0, addedContent: "" });
+      digestInputs.push({ path: record.path, status: record.status, content: "" });
+      continue;
+    }
+    const stats = lstatSync(absFile);
+    if (stats.isSymbolicLink()) {
+      violations.push(`Symlink file prohibited in candidate patch: ${record.path}`);
+      changedFiles.push({ path: record.path, status: record.status, bytes: 0 });
+      patchReports.push({ path: record.path, status: record.status, bytes: 0, addedContent: "" });
+      continue;
+    }
+    const fileText = readFileSync6(absFile, "utf8");
+    const fileBytes = Buffer.byteLength(fileText, "utf8");
+    if (record.status === "added") {
+      totalDiffBytes += fileBytes;
+      extraPatchChunks.push(formatAddedFileUnifiedDiff(record.path, fileText));
+    }
+    changedFiles.push({ path: record.path, status: record.status, bytes: fileBytes });
+    patchReports.push({
+      path: record.path,
+      status: record.status,
+      bytes: fileBytes,
+      addedContent: fileText
+    });
+    digestInputs.push({ path: record.path, status: record.status, content: fileText });
+  }
+  const patchDecision = evaluatePatch(policy, {
+    files: patchReports,
+    diffBytes: totalDiffBytes
+  });
+  if (!patchDecision.allowed) {
+    violations.push(...patchDecision.reasons);
+  }
+  const checks = [];
+  if (violations.length === 0) {
+    for (const command of policy.verification.requiredChecks) {
+      const checkResult = await runCheckCommand(
+        workspacePath,
+        command,
+        policy.verification.checkTimeoutMs
+      );
+      checks.push(checkResult);
+      if (!checkResult.passed) {
+        violations.push(
+          `Check failed (${command.join(" ")}) with exit code ${checkResult.exitCode}.`
+        );
+      }
+    }
+  }
+  const patchDigest = digestValue(digestInputs);
+  const receipt = {
+    schemaVersion: "1.0.0",
+    runId,
+    handoffId: handoff.handoffId,
+    policyDigest: computePolicyDigest(policy),
+    specDigest: handoff.specDigest,
+    patchDigest,
+    passed: violations.length === 0 && checks.every((c) => c.passed),
+    changedFiles,
+    diffBytes: totalDiffBytes,
+    checks,
+    violations,
+    verifiedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  assertValidSchema("verification-receipt", receipt);
+  const rawCombined = [trackedDiff.replace(/\n+$/, ""), ...extraPatchChunks].filter(Boolean).join("\n");
+  const combinedPatch = rawCombined ? `${rawCombined}
+` : "";
+  return { receipt, patchText: combinedPatch };
+}
+
+// packages/runner/src/pipeline.ts
+function createRunId(prefix = "run") {
+  const cleanPrefix = prefix.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "").slice(0, 24);
+  return `${cleanPrefix || "run"}-${randomBytes(4).toString("hex")}`;
+}
+function createDefaultAgentRegistry(extraAdapters) {
+  const registry = new AgentRegistry();
+  registry.register(new SyntheticCodingAgent());
+  if (extraAdapters) {
+    for (const adapter of extraAdapters) {
+      registry.register(adapter);
+    }
+  }
+  return registry;
+}
+var FeatureRacerPipeline = class {
+  policy;
+  policyDigest;
+  ledger;
+  constructor(options) {
+    this.policy = options.policy;
+    this.policyDigest = computePolicyDigest(options.policy);
+    this.ledger = options.ledger ?? new ProvenanceLedger();
+  }
+  intakeAndDraft(signal, options) {
+    return this.intakeBatchAndDraft([signal], options);
+  }
+  intakeBatchAndDraft(signals, options) {
+    if (signals.length === 0) {
+      throw new Error("At least one intelligence signal is required.");
+    }
+    const runId = options?.runId ?? createRunId("race");
+    const actor = options?.actor ?? "zone-a-intake";
+    const intelDigests = [];
+    for (const signal of signals) {
+      const intelDigest = digestValue(signal);
+      const intakeDecision = evaluateIntelligenceIntake(this.policy, signal);
+      if (!intakeDecision.allowed) {
+        this.ledger.append({
+          runId,
+          stage: "intel_ingested",
+          outcome: "denied",
+          actor,
+          policyDigest: this.policyDigest,
+          inputDigests: [intelDigest],
+          outputDigest: intelDigest,
+          signingKeyPem: options?.signingKeyPem,
+          metadata: {
+            intelId: signal.intelId,
+            code: intakeDecision.code,
+            reasons: intakeDecision.reasons
+          }
+        });
+        throw new Error(
+          `Intelligence intake denied (${intakeDecision.code}): ${intakeDecision.reasons.join("; ")}`
+        );
+      }
+      this.ledger.append({
+        runId,
+        stage: "intel_ingested",
+        outcome: "allowed",
+        actor,
+        policyDigest: this.policyDigest,
+        inputDigests: [intelDigest],
+        outputDigest: intelDigest,
+        signingKeyPem: options?.signingKeyPem,
+        metadata: {
+          intelId: signal.intelId,
+          sourceKind: signal.sourceKind,
+          ...signal.trackedSourceId ? { trackedSourceId: signal.trackedSourceId } : {},
+          ...signal.releaseTag ? { releaseTag: signal.releaseTag } : {}
+        }
+      });
+      if (signal.trackedSourceId) {
+        const trackedSource = this.policy.intake.trackedSources?.find(
+          (s) => s.sourceId === signal.trackedSourceId
+        );
+        if (trackedSource) {
+          const licenseResolution = resolveSourceLicenseRule(this.policy, trackedSource);
+          if (licenseResolution.legalEvidenceRequired || this.policy.intake.retainLegalEvidence) {
+            this.ledger.append({
+              runId,
+              stage: "license_evaluated",
+              outcome: "allowed",
+              actor: "policy-license-governance",
+              policyDigest: this.policyDigest,
+              inputDigests: [intelDigest],
+              outputDigest: digestValue(licenseResolution),
+              signingKeyPem: options?.signingKeyPem,
+              metadata: {
+                ...licenseResolution,
+                ...signal.releaseTag ? { releaseTag: signal.releaseTag } : {}
+              }
+            });
+          }
+        }
+      }
+      intelDigests.push(intelDigest);
+    }
+    const spec = draftCleanRoomSpecFromSignals(signals, this.policy, {
+      specId: options?.specId,
+      title: options?.title,
+      targetModule: options?.targetModule
+    });
+    const specDigest = digestValue(spec);
+    this.ledger.append({
+      runId,
+      stage: "spec_drafted",
+      outcome: "passed",
+      actor: "zone-a-synthesizer",
+      policyDigest: this.policyDigest,
+      inputDigests: intelDigests,
+      outputDigest: specDigest,
+      signingKeyPem: options?.signingKeyPem,
+      metadata: {
+        specId: spec.specId,
+        targetModule: spec.targetModule,
+        sourceCount: signals.length
+      }
+    });
+    return { runId, spec };
+  }
+  async runAutomated(input) {
+    if (this.policy.approvals.mode !== "automated" || this.policy.approvals.requireHumanApproval) {
+      throw new Error(
+        'Automated execution denied: approvals.mode must be "automated" with requireHumanApproval=false.'
+      );
+    }
+    const { runId, spec } = this.intakeBatchAndDraft(input.signals, {
+      runId: input.runId,
+      actor: this.policy.approvals.automationPrincipal,
+      targetModule: input.targetModule,
+      signingKeyPem: input.signingKeys.privateKeyPem
+    });
+    const handoff = this.approveAndSign({
+      runId,
+      spec,
+      approval: {
+        actor: this.policy.approvals.automationPrincipal,
+        actorType: "Automation",
+        approvedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        reason: "Automated standing policy approval"
+      },
+      privateKeyPem: input.signingKeys.privateKeyPem
+    });
+    const execution = await this.engineerAndVerify({
+      runId,
+      handoff,
+      publicKeyPem: input.signingKeys.publicKeyPem,
+      targetRepoPath: input.targetRepoPath,
+      provider: input.provider,
+      registry: input.registry
+    });
+    return { runId, spec, handoff, execution };
+  }
+  approveAndSign(input) {
+    const specDigest = digestValue(input.spec);
+    const decision = evaluateApproval(
+      this.policy,
+      input.approval.actor,
+      input.approval.actorType,
+      input.spec
+    );
+    if (!decision.allowed) {
+      this.ledger.append({
+        runId: input.runId,
+        stage: "spec_rejected",
+        outcome: "denied",
+        actor: input.approval.actor,
+        policyDigest: this.policyDigest,
+        inputDigests: [specDigest],
+        outputDigest: specDigest,
+        metadata: { code: decision.code, reasons: decision.reasons }
+      });
+      throw new Error(`Spec approval denied (${decision.code}): ${decision.reasons.join("; ")}`);
+    }
+    this.ledger.append({
+      runId: input.runId,
+      stage: "spec_approved",
+      outcome: "allowed",
+      actor: input.approval.actor,
+      policyDigest: this.policyDigest,
+      inputDigests: [specDigest],
+      outputDigest: specDigest,
+      signingKeyPem: input.privateKeyPem
+    });
+    const handoff = signHandoff({
+      spec: input.spec,
+      approval: input.approval,
+      policy: this.policy,
+      privateKeyPem: input.privateKeyPem,
+      ttlSeconds: input.ttlSeconds
+    });
+    this.ledger.append({
+      runId: input.runId,
+      stage: "handoff_signed",
+      outcome: "passed",
+      actor: input.approval.actor,
+      policyDigest: this.policyDigest,
+      inputDigests: [specDigest],
+      outputDigest: handoff.payloadDigest,
+      signingKeyPem: input.privateKeyPem,
+      metadata: { handoffId: handoff.handoffId, keyId: handoff.keyId }
+    });
+    return handoff;
+  }
+  async engineerAndVerify(input) {
+    const runId = input.runId ?? createRunId("exec");
+    const verification = verifyHandoff({
+      handoff: input.handoff,
+      publicKeyPem: input.publicKeyPem,
+      expectedPolicyDigest: this.policyDigest,
+      trustedKeyIds: this.policy.approvals.trustedKeyIds,
+      trackedSources: this.policy.intake.trackedSources,
+      now: input.now
+    });
+    if (!verification.ok) {
+      this.ledger.append({
+        runId,
+        stage: "handoff_verified",
+        outcome: "failed",
+        actor: "zone-b-gate",
+        policyDigest: this.policyDigest,
+        inputDigests: [input.handoff.payloadDigest],
+        outputDigest: input.handoff.specDigest,
+        metadata: { errors: verification.errors }
+      });
+      throw new Error(`Handoff verification failed: ${verification.errors.join("; ")}`);
+    }
+    this.ledger.append({
+      runId,
+      stage: "handoff_verified",
+      outcome: "passed",
+      actor: "zone-b-gate",
+      policyDigest: this.policyDigest,
+      inputDigests: [verification.payloadDigest],
+      outputDigest: verification.specDigest,
+      metadata: { handoffId: verification.handoffId, keyId: verification.keyId }
+    });
+    const registry = input.registry ?? createDefaultAgentRegistry();
+    const provider = input.provider ?? "synthetic";
+    const sandbox = IsolatedSandbox.create(input.targetRepoPath, runId);
+    try {
+      const agentResult = await registry.execute(provider, {
+        runId,
+        handoff: input.handoff,
+        workspacePath: sandbox.workspacePath,
+        policy: this.policy,
+        timeoutMs: this.policy.agents.timeoutMs
+      });
+      this.ledger.append({
+        runId,
+        stage: "agent_executed",
+        outcome: "passed",
+        actor: `${agentResult.provider}:${agentResult.model}`,
+        policyDigest: this.policyDigest,
+        inputDigests: [verification.specDigest, agentResult.promptDigest],
+        outputDigest: digestValue(agentResult),
+        metadata: { changedFiles: agentResult.changedFiles }
+      });
+      const { receipt, patchText } = await verifyWorkspace({
+        runId,
+        handoff: input.handoff,
+        workspacePath: sandbox.workspacePath,
+        policy: this.policy
+      });
+      this.ledger.append({
+        runId,
+        stage: "patch_verified",
+        outcome: receipt.passed ? "passed" : "failed",
+        actor: "zone-b-verifier",
+        policyDigest: this.policyDigest,
+        inputDigests: [digestValue(agentResult)],
+        outputDigest: receipt.patchDigest,
+        metadata: {
+          passed: receipt.passed,
+          diffBytes: receipt.diffBytes,
+          violations: receipt.violations
+        }
+      });
+      return {
+        runId,
+        agentResult,
+        verificationReceipt: receipt,
+        patchText
+      };
+    } finally {
+      sandbox.dispose();
+    }
+  }
+};
+
+// packages/github/src/render.ts
+function finalizeDownstreamMarkdown(text, maxBytes = 16384, trackedSources) {
+  const clean = sanitizeForDisplay(text);
+  const capped = Buffer.byteLength(clean, "utf8") <= maxBytes ? clean : `${clean.slice(0, Math.max(0, maxBytes - 32))}
+
+[truncated]`;
+  const leaks = scanDownstreamMentions(capped, trackedSources);
+  if (leaks.length > 0) {
+    throw new Error(
+      `Blocked downstream render due to disallowed competitor/copy mention: ${leaks.map((l) => l.rule).join(", ")}`
+    );
+  }
+  return capped;
+}
+function renderDraftPrBody(input) {
+  const checkRows = input.receipt.checks.map(
+    (c) => `| \`${c.command.join(" ")}\` | ${c.passed ? "PASS" : "FAIL"} | ${c.exitCode} | ${c.durationMs}ms |`
+  );
+  const passedChecks = input.receipt.checks.filter((c) => c.passed).length;
+  const body = [
+    `## ${input.handoff.spec.title}`,
+    "",
+    input.handoff.spec.summary,
+    "",
+    "### Build & Verification Receipt",
+    `- **Specification:** \`${input.handoff.spec.specId}\` (\`${input.handoff.specDigest.slice(0, 16)}\`)`,
+    `- **Handoff ID:** \`${input.handoff.handoffId}\` (authorized by \`${input.handoff.approval.actor}\` with key \`${input.handoff.keyId}\`)`,
+    `- **Agent Provider:** \`${input.agentResult.provider}\` (\`${input.agentResult.model}\`)`,
+    `- **Patch Digest:** \`${input.receipt.patchDigest.slice(0, 16)}\` (${input.receipt.diffBytes} bytes)`,
+    `- **Checks:** ${passedChecks}/${input.receipt.checks.length} passed (${input.receipt.passed ? "PASSED" : "FAILED"})`,
+    "",
+    "### Independent Implementation Notes",
+    `- Independently implemented and tested from signed specification \`${input.handoff.spec.specId}\` (\`${input.handoff.specDigest.slice(0, 16)}\`).`,
+    "- Zero third-party source code or external product identifiers crossed the engineering boundary.",
+    "",
+    "### Verification Checks",
+    "| Command | Status | Exit | Duration |",
+    "| --- | --- | --- | --- |",
+    ...checkRows,
+    "",
+    "### Changed Files",
+    ...input.receipt.changedFiles.map((f) => `- \`${f.path}\` (${f.status}, ${f.bytes} bytes)`),
+    "",
+    input.manifest.markdown
+  ].join("\n");
+  return finalizeDownstreamMarkdown(body, input.maxBytes, input.trackedSources);
+}
+
+// packages/github/src/phases.ts
+var MAX_PACKET_BASE64_BYTES = 96e3;
+function encodeActionPacket(value) {
+  const encoded = Buffer.from(JSON.stringify(value), "utf8").toString("base64");
+  if (encoded.length > MAX_PACKET_BASE64_BYTES) {
+    throw new Error(`Action packet exceeds ${MAX_PACKET_BASE64_BYTES} base64 bytes.`);
+  }
+  return encoded;
+}
+function decodeActionPacket(packet) {
+  if (!packet || packet.length > MAX_PACKET_BASE64_BYTES) {
+    throw new Error("Action packet is missing or exceeds size limit.");
+  }
+  return JSON.parse(Buffer.from(packet, "base64").toString("utf8"));
+}
+function computeActionBinding(ctx, policy) {
+  return digestValue({
+    repository: ctx.repository,
+    runId: ctx.runId,
+    actor: ctx.actor,
+    policyDigest: computePolicyDigest(policy)
+  });
+}
+function runIntakePhase(input) {
+  const pipeline = new FeatureRacerPipeline({ policy: input.policy });
+  const { runId, spec } = pipeline.intakeAndDraft(input.signal, { actor: input.ctx.actor });
+  const packet = {
+    binding: computeActionBinding(input.ctx, input.policy),
+    pipelineRunId: runId,
+    specDigest: digestValue(spec),
+    spec
+  };
+  return encodeActionPacket(packet);
+}
+function runSignPhase(input) {
+  const parsed = decodeActionPacket(input.intakePacket);
+  const expectedBinding = computeActionBinding(input.ctx, input.policy);
+  if (parsed.binding !== expectedBinding) {
+    throw new Error("Stale or cross-run intake packet binding.");
+  }
+  if (digestValue(parsed.spec) !== parsed.specDigest) {
+    throw new Error("Intake packet specDigest mismatch.");
+  }
+  const actorType = input.actorType ?? (input.policy.approvals.mode === "automated" && input.ctx.actor === input.policy.approvals.automationPrincipal ? "Automation" : "User");
+  const pipeline = new FeatureRacerPipeline({ policy: input.policy });
+  const handoff = pipeline.approveAndSign({
+    runId: parsed.pipelineRunId,
+    spec: parsed.spec,
+    approval: {
+      actor: input.ctx.actor,
+      actorType,
+      approvedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      ...input.reason ? { reason: input.reason } : {}
+    },
+    privateKeyPem: input.privateKeyPem
+  });
+  const out = {
+    binding: expectedBinding,
+    pipelineRunId: parsed.pipelineRunId,
+    handoff
+  };
+  return encodeActionPacket(out);
+}
+async function runEngineerAndVerifyPhase(input) {
+  const parsed = decodeActionPacket(input.handoffPacket);
+  const expectedBinding = computeActionBinding(input.ctx, input.policy);
+  if (parsed.binding !== expectedBinding) {
+    throw new Error("Stale or cross-run handoff packet binding.");
+  }
+  const pipeline = new FeatureRacerPipeline({ policy: input.policy });
+  const result = await pipeline.engineerAndVerify({
+    runId: parsed.pipelineRunId,
+    handoff: parsed.handoff,
+    publicKeyPem: input.publicKeyPem,
+    targetRepoPath: input.targetRepoPath,
+    provider: input.provider ?? "synthetic"
+  });
+  const out = {
+    binding: expectedBinding,
+    pipelineRunId: parsed.pipelineRunId,
+    handoff: parsed.handoff,
+    agentResult: result.agentResult,
+    receipt: result.verificationReceipt
+  };
+  return encodeActionPacket(out);
+}
+async function runPublishPhase(input) {
+  const parsed = decodeActionPacket(input.verificationPacket);
+  const expectedBinding = computeActionBinding(input.ctx, input.policy);
+  if (parsed.binding !== expectedBinding) {
+    throw new Error("Stale or cross-run verification packet binding.");
+  }
+  if (!parsed.receipt.passed) {
+    throw new Error(
+      `Cannot publish failed verification receipt: ${parsed.receipt.violations.join("; ")}`
+    );
+  }
+  if (input.publicKeyPem) {
+    const handoffCheck = verifyHandoff({
+      handoff: parsed.handoff,
+      publicKeyPem: input.publicKeyPem,
+      expectedPolicyDigest: computePolicyDigest(input.policy),
+      trustedKeyIds: input.policy.approvals.trustedKeyIds,
+      trackedSources: input.policy.intake.trackedSources
+    });
+    if (!handoffCheck.ok) {
+      throw new Error(`Publish handoff re-verification failed: ${handoffCheck.errors.join("; ")}`);
+    }
+  }
+  const ledger = new ProvenanceLedger();
+  ledger.append({
+    runId: parsed.pipelineRunId,
+    stage: "patch_verified",
+    outcome: "passed",
+    actor: "action-publish-gate",
+    policyDigest: computePolicyDigest(input.policy),
+    inputDigests: [parsed.handoff.specDigest],
+    outputDigest: parsed.receipt.patchDigest
+  });
+  const manifest = buildProvenanceManifest(ledger.all(), parsed.pipelineRunId);
+  const body = renderDraftPrBody({
+    handoff: parsed.handoff,
+    agentResult: parsed.agentResult,
+    receipt: parsed.receipt,
+    manifest,
+    maxBytes: input.policy.github.maxCommentBytes,
+    trackedSources: input.policy.intake.trackedSources
+  });
+  return input.transport.createDraftPullRequest({
+    repository: input.ctx.repository,
+    title: `feat: ${parsed.handoff.spec.title}`,
+    head: `featureracer/${parsed.pipelineRunId}`,
+    base: input.ctx.defaultBranch,
+    body,
+    draft: true
+  });
+}
+
+// apps/github-bot/src/action.ts
+function requiredEnv(name) {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`Missing required environment variable ${name}.`);
+  }
+  return value;
+}
+function optionalInput(name) {
+  const upper = name.toUpperCase();
+  const hyphenKey = `INPUT_${upper}`;
+  if (process.env[hyphenKey]) return process.env[hyphenKey];
+  const underscoreKey = `INPUT_${upper.replace(/-/g, "_")}`;
+  if (process.env[underscoreKey]) return process.env[underscoreKey];
+  return void 0;
+}
+function requiredInput(name) {
+  const value = optionalInput(name);
+  if (!value) {
+    throw new Error(`Missing required action input "${name}".`);
+  }
+  return value;
+}
+async function runAction() {
+  const phase = requiredInput("phase");
+  if (requiredEnv("GITHUB_RUN_ATTEMPT") !== "1") {
+    throw new Error("Refusing re-run attempt (GITHUB_RUN_ATTEMPT must be 1).");
+  }
+  const event = JSON.parse(readFileSync7(requiredEnv("GITHUB_EVENT_PATH"), "utf8"));
+  const ctx = {
+    repository: requiredEnv("GITHUB_REPOSITORY"),
+    runId: requiredEnv("GITHUB_RUN_ID"),
+    actor: requiredEnv("GITHUB_ACTOR"),
+    defaultBranch: event.repository?.default_branch ?? "main"
+  };
+  const policyPath = optionalInput("policy-path");
+  const policy = policyPath ? loadPolicyFromFile(policyPath).policy : structuredClone(DEFAULT_POLICY);
+  const outputPath = requiredEnv("GITHUB_OUTPUT");
+  if (phase === "intake") {
+    const signal = JSON.parse(
+      readFileSync7(requiredInput("signal-path"), "utf8")
+    );
+    const packet = runIntakePhase({ ctx, policy, signal });
+    appendFileSync2(outputPath, `packet=${packet}
+`);
+    return;
+  }
+  if (phase === "sign") {
+    const actorTypeInput = optionalInput("actor-type");
+    const actorType = actorTypeInput === "Automation" || actorTypeInput === "User" ? actorTypeInput : void 0;
+    const packet = runSignPhase({
+      ctx,
+      policy,
+      intakePacket: requiredInput("packet"),
+      privateKeyPem: requiredInput("signing-key"),
+      actorType,
+      reason: optionalInput("reason")
+    });
+    appendFileSync2(outputPath, `packet=${packet}
+`);
+    return;
+  }
+  if (phase === "engineer") {
+    const provider = optionalInput("provider") || "synthetic";
+    const packet = await runEngineerAndVerifyPhase({
+      ctx,
+      policy,
+      handoffPacket: requiredInput("packet"),
+      publicKeyPem: requiredInput("public-key"),
+      targetRepoPath: optionalInput("target-repo") || process.cwd(),
+      provider
+    });
+    appendFileSync2(outputPath, `packet=${packet}
+`);
+    return;
+  }
+  if (phase === "publish") {
+    const token = optionalInput("github-token");
+    const transport = policy.features.productionRepoWrites && token ? new RestGitHubTransport({ policy, token }) : new DryRunGitHubTransport(policy);
+    const pr = await runPublishPhase({
+      ctx,
+      policy,
+      verificationPacket: requiredInput("packet"),
+      transport,
+      publicKeyPem: optionalInput("public-key")
+    });
+    appendFileSync2(outputPath, `pr_url=${pr.url}
+`);
+    return;
+  }
+  throw new Error(`Unsupported phase "${phase}".`);
+}
+try {
+  await runAction();
+} catch {
+  console.error(
+    "::error::Feature Racer action phase failed. Check policy gates, clean-room checks, handoff signature, or run attempt."
+  );
+  process.exitCode = 1;
+}
