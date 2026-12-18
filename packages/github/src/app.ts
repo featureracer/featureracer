@@ -22,7 +22,7 @@ export function createAppJwt(appId: number, privateKeyPem: string): string {
   if (!Number.isInteger(appId) || appId <= 0) {
     throw new TypeError("appId must be a positive integer.");
   }
-  if (!privateKeyPem || !privateKeyPem.includes("-----BEGIN ")) {
+  if (!privateKeyPem?.includes("-----BEGIN ")) {
     throw new TypeError("privateKeyPem must be a valid PEM private key.");
   }
   const nowSeconds = Math.floor(Date.now() / 1000);
