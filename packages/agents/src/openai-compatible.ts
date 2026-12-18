@@ -20,16 +20,11 @@ export type WorkspaceContextSummary = {
 };
 
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "coverage", "target"]);
-const EXCERPT_PATHS = [
-  "Cargo.toml",
-  "crates/lhb-core/Cargo.toml",
-  "crates/lhb-core/src/lib.rs",
-  "src/lib.rs",
-  "src/main.rs",
-  "package.json",
-  "src/index.js",
-  "src/index.ts",
-];
+const CONTEXT_EXCERPT_RE =
+  /^(?:Cargo\.toml|package\.json|apps\/mobile\/package\.json|crates\/[^/]+\/Cargo\.toml|crates\/[^/]+\/src\/(?:lib|main|runtime)\.rs|crates\/[^/]+\/tests\/[^/]+\.rs|src\/(?:lib|main)\.rs|src\/index\.(?:js|ts)|apps\/mobile\/src\/[^/]+\.ts)$/;
+const MAX_EXCERPT_FILES = 12;
+const MAX_EXCERPT_FILE_BYTES = 6144;
+const MAX_TOTAL_EXCERPT_BYTES = 32 * 1024;
 
 /**
  * Strips optional markdown code fences and parses a coding agent's FileEditProposal JSON.
@@ -79,12 +74,20 @@ export function collectWorkspaceContext(workspacePath: string): WorkspaceContext
   walk("");
 
   const excerpts: Record<string, string> = {};
-  for (const relPath of EXCERPT_PATHS) {
-    if (isProtectedPath(relPath)) continue;
+  let totalExcerptBytes = 0;
+  let excerptCount = 0;
+  for (const relPath of files) {
+    if (excerptCount >= MAX_EXCERPT_FILES || totalExcerptBytes >= MAX_TOTAL_EXCERPT_BYTES) break;
+    if (!CONTEXT_EXCERPT_RE.test(relPath) || isProtectedPath(relPath)) continue;
     const absPath = join(absRoot, relPath);
     if (existsSync(absPath)) {
       try {
-        excerpts[relPath] = sanitizeForDisplay(readFileSync(absPath, "utf8")).slice(0, 4096);
+        const remaining = MAX_TOTAL_EXCERPT_BYTES - totalExcerptBytes;
+        const limit = Math.min(MAX_EXCERPT_FILE_BYTES, remaining);
+        const text = sanitizeForDisplay(readFileSync(absPath, "utf8")).slice(0, limit);
+        excerpts[relPath] = text;
+        totalExcerptBytes += Buffer.byteLength(text, "utf8");
+        excerptCount += 1;
       } catch {
         // Ignore unreadable optional excerpt files.
       }
@@ -178,6 +181,7 @@ export class OpenAICompatibleAdapter implements CodingAgentAdapter {
       body: JSON.stringify({
         model: this.model,
         temperature: 0,
+        max_tokens: 16384,
         response_format: { type: "json_object" },
         messages: [
           { role: "system", content: prompt.text },

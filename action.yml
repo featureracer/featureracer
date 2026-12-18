@@ -47,7 +47,7 @@ inputs:
     description: Ed25519 public key PEM (engineer phase)
     required: false
   provider:
-    description: Coding agent provider (defaults to synthetic)
+    description: Coding agent provider (auto, synthetic, openai-compatible, or anthropic)
     default: synthetic
   target-repo:
     description: Target repository path inside runner (engineer phase)

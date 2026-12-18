@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { IntelligenceSignal, SignedHandoff } from "@featureracer/core";
-import { generateSigningKeyPair } from "@featureracer/handoff";
+import { draftCleanRoomSpec, generateSigningKeyPair, signHandoff } from "@featureracer/handoff";
 import { DEFAULT_POLICY } from "@featureracer/policy";
 import { buildProvenanceManifest, ProvenanceLedger } from "@featureracer/provenance";
-import { FeatureRacerPipeline, safeGit } from "@featureracer/runner";
+import { FeatureRacerPipeline, safeGit, verifyWorkspace } from "@featureracer/runner";
 
 const approvedSignal = JSON.parse(
   readFileSync(
@@ -170,4 +170,87 @@ test("runAutomated processes multi-source signals end-to-end with private releas
     valid: true,
     errors: [],
   });
+});
+
+test("verifyWorkspace enforces e2eChecks, forbidPlaceholders, and requireTestsInPatch", async () => {
+  const keys = generateSigningKeyPair();
+  const basePolicy = structuredClone(DEFAULT_POLICY);
+  basePolicy.approvals.trustedKeyIds = [keys.keyId];
+  basePolicy.verification.requiredChecks = [["node", "-e", "process.exit(0)"]];
+  basePolicy.verification.e2eChecks = [["node", "-e", "console.log('e2e-ok')"]];
+  basePolicy.verification.forbidPlaceholders = true;
+  basePolicy.verification.requireTestsInPatch = true;
+
+  const workDir = mkdtempSync(join(tmpdir(), "fr-quality-gates-"));
+  try {
+    cpSync(fixtureTargetRepo, workDir, { recursive: true });
+    safeGit(workDir, ["init", "-b", "main"]);
+    safeGit(workDir, ["add", "-A"]);
+    safeGit(workDir, [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-m",
+      "seed",
+    ]);
+
+    const spec = draftCleanRoomSpec(approvedSignal, basePolicy);
+    const handoff = signHandoff({
+      spec,
+      approval: {
+        actor: "featureracer-automation",
+        actorType: "Automation",
+        approvedAt: "2026-12-18T12:00:00.000Z",
+      },
+      policy: basePolicy,
+      privateKeyPem: keys.privateKeyPem,
+    });
+    assert.ok(spec.testContract.some((line) => /End-to-end integration tests/i.test(line)));
+
+    // 1. Placeholder stub rejected
+    writeFileSync(
+      join(workDir, "src/stub.rs"),
+      "pub fn run() { todo!(); }\n#[test]\nfn t() {}\n",
+      "utf8",
+    );
+    const stubOut = await verifyWorkspace({
+      runId: "run-stub",
+      handoff,
+      workspacePath: workDir,
+      policy: basePolicy,
+    });
+    assert.equal(stubOut.receipt.passed, false);
+    assert.ok(stubOut.receipt.violations.some((v) => /Placeholder stub detected/.test(v)));
+
+    // 2. Missing tests rejected
+    writeFileSync(join(workDir, "src/stub.rs"), "pub fn run() -> u32 { 42 }\n", "utf8");
+    const noTestOut = await verifyWorkspace({
+      runId: "run-notest",
+      handoff,
+      workspacePath: workDir,
+      policy: basePolicy,
+    });
+    assert.equal(noTestOut.receipt.passed, false);
+    assert.ok(noTestOut.receipt.violations.some((v) => /unit or E2E test coverage/.test(v)));
+
+    // 3. Real code + test passes requiredChecks AND e2eChecks
+    writeFileSync(
+      join(workDir, "src/stub.rs"),
+      "pub fn run() -> u32 { 42 }\n#[test]\nfn run_returns_42() { assert_eq!(run(), 42); }\n",
+      "utf8",
+    );
+    const passOut = await verifyWorkspace({
+      runId: "run-pass",
+      handoff,
+      workspacePath: workDir,
+      policy: basePolicy,
+    });
+    assert.equal(passOut.receipt.passed, true);
+    assert.equal(passOut.receipt.checks.length, 2);
+    assert.ok(passOut.receipt.checks.every((c) => c.passed));
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
 });

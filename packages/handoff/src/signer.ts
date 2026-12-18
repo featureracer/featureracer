@@ -156,6 +156,11 @@ export function draftCleanRoomSpecFromSignals(
     testContract: [
       "Deterministic unit tests covering nominal behavior, boundary inputs, and invalid arguments",
       "All existing repository tests remain passing without relaxation",
+      ...((policy.verification.e2eChecks?.length ?? 0) > 0
+        ? [
+            "End-to-end integration tests exercise the new capability against the runtime without stubs or placeholders",
+          ]
+        : []),
     ],
     provenanceRef: primaryRef,
     ...(provenanceRefs.length > 1 ? { provenanceRefs } : {}),

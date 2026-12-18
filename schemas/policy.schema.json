@@ -216,6 +216,16 @@
             "items": { "type": "string", "minLength": 1, "maxLength": 200 }
           }
         },
+        "e2eChecks": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+          }
+        },
+        "requireTestsInPatch": { "type": "boolean" },
+        "forbidPlaceholders": { "type": "boolean" },
         "checkTimeoutMs": {
           "type": "integer",
           "minimum": 1000,
@@ -297,11 +307,15 @@
         "formFactors": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 6,
+          "maxItems": 7,
           "items": {
             "type": "string",
-            "enum": ["cli", "tui", "server", "desktop", "library", "web"]
+            "enum": ["cli", "tui", "server", "desktop", "library", "web", "mobile"]
           }
+        },
+        "mobileFramework": {
+          "type": "string",
+          "enum": ["react_native", "native_swift_kotlin", "flutter"]
         },
         "containerized": { "type": "boolean" },
         "basicRequirements": {

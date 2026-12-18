@@ -67,7 +67,7 @@ export class AnthropicAdapter implements CodingAgentAdapter {
       },
       body: JSON.stringify({
         model: this.model,
-        max_tokens: 4096,
+        max_tokens: 16384,
         system: prompt.text,
         messages: [
           {

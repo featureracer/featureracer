@@ -507,6 +507,34 @@ test("targetProject policy validates invariants and resolves efficiency-first ta
     const forced = resolveTargetStack({ policy: explicitPolicy, targetRepoPath: existingGoDir });
     assert.equal(forced.language, "python");
     assert.equal(forced.resolutionSource, "explicit_policy");
+
+    // Mobile cue infers "mobile" form factor and defaults mobileFramework to react_native
+    const mobileStack = resolveTargetStack({
+      policy: DEFAULT_POLICY,
+      targetRepoPath: emptyDir,
+      upstreamHints: ["Companion mobile app for iOS and Android notifications"],
+    });
+    assert.ok(mobileStack.formFactors.includes("mobile"));
+    assert.equal(mobileStack.mobileFramework, "react_native");
+
+    // Explicit mobileFramework override and verification quality flags validate cleanly
+    const qualityPolicy = structuredClone(DEFAULT_POLICY);
+    qualityPolicy.targetProject = {
+      stackResolutionMode: "explicit",
+      primaryLanguage: "rust",
+      languagePreference: ["rust"],
+      formFactors: ["library", "server", "mobile"],
+      mobileFramework: "native_swift_kotlin",
+      containerized: true,
+      autoBootstrapEmptyRepo: false,
+    };
+    qualityPolicy.verification.e2eChecks = [["node", "--test", "apps/mobile/test"]];
+    qualityPolicy.verification.requireTestsInPatch = true;
+    qualityPolicy.verification.forbidPlaceholders = true;
+    const parsedQuality = parsePolicy(qualityPolicy);
+    assert.equal(parsedQuality.policy.targetProject?.mobileFramework, "native_swift_kotlin");
+    assert.equal(parsedQuality.policy.verification.forbidPlaceholders, true);
+    assert.equal(parsedQuality.policy.verification.requireTestsInPatch, true);
   } finally {
     rmSync(emptyDir, { recursive: true, force: true });
     rmSync(existingGoDir, { recursive: true, force: true });

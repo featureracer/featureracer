@@ -216,7 +216,19 @@ async function runAction(): Promise<void> {
   }
 
   if (phase === "engineer") {
-    const provider = (optionalInput("provider") || "synthetic") as ProviderName;
+    const rawProvider = optionalInput("provider") || "synthetic";
+    const provider: ProviderName =
+      rawProvider === "auto"
+        ? policy.features.paidModelCalls &&
+          process.env.OPENAI_API_KEY &&
+          policy.agents.allowedProviders.includes("openai-compatible")
+          ? "openai-compatible"
+          : policy.features.paidModelCalls &&
+              process.env.ANTHROPIC_API_KEY &&
+              policy.agents.allowedProviders.includes("anthropic")
+            ? "anthropic"
+            : "synthetic"
+        : (rawProvider as ProviderName);
     const packet = await runEngineerAndVerifyPhase({
       ctx,
       policy,

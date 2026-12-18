@@ -88,7 +88,7 @@ async function runCheckCommand(
   const start = Date.now();
   try {
     const extraEnv =
-      binary === "cargo"
+      binary === "cargo" || existsSync(join(workspacePath, "Cargo.toml"))
         ? { CARGO_TARGET_DIR: join(tmpdir(), "featureracer-cargo-target") }
         : undefined;
     const { stdout, stderr } = await execFileAsync(binary, args, {
@@ -196,7 +196,44 @@ export async function verifyWorkspace(input: {
 
   const checks: CheckExecution[] = [];
   if (violations.length === 0) {
-    for (const command of policy.verification.requiredChecks) {
+    if (policy.verification.forbidPlaceholders) {
+      for (const report of patchReports) {
+        if (report.status === "deleted" || !report.addedContent) continue;
+        const codeLines = report.addedContent
+          .split(/\r?\n/)
+          .filter((line) => !/^\s*\/\//.test(line))
+          .join("\n");
+        if (
+          /\b(?:todo|unimplemented)!\s*\(/.test(codeLines) ||
+          /throw\s+new\s+Error\(\s*["']not implemented["']\s*\)/i.test(codeLines)
+        ) {
+          violations.push(`Placeholder stub detected in ${report.path}`);
+        }
+      }
+    }
+
+    if (policy.verification.requireTestsInPatch) {
+      const hasTests = patchReports.some((report) => {
+        if (report.status === "deleted") return false;
+        const isTestPath =
+          /(?:^|\/)(?:tests?|__tests__)\//.test(report.path) ||
+          /\.test\.[^/]+$/.test(report.path) ||
+          /_test\.go$/.test(report.path);
+        if (isTestPath) return true;
+        return /#\[(?:tokio::)?test\]|\btest\s*\(|\bfunc\s+Test[A-Z]/.test(report.addedContent);
+      });
+      if (!hasTests) {
+        violations.push("Patch must include automated unit or E2E test coverage.");
+      }
+    }
+  }
+
+  if (violations.length === 0) {
+    const allChecks = [
+      ...policy.verification.requiredChecks,
+      ...(policy.verification.e2eChecks ?? []),
+    ];
+    for (const command of allChecks) {
       const checkResult = await runCheckCommand(
         workspacePath,
         command,

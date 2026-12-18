@@ -6,6 +6,7 @@ import {
   scanCleanRoomTaint,
   scanDownstreamMentions,
   scanSecrets,
+  sha256Hex,
   type TrackedProductSource,
 } from "@featureracer/core";
 import { type ResolvedTargetStack, resolveTargetStack } from "@featureracer/policy";
@@ -47,6 +48,7 @@ const GENERIC_LABEL_WORDS = new Set([
   "edition",
   "community",
   "sdk",
+  "bot",
 ]);
 
 const RUST_KEYWORDS = new Set([
@@ -118,6 +120,23 @@ function collectSensitiveTokens(
   source: TrackedProductSource,
   allSources?: readonly TrackedProductSource[],
 ): string[] {
+  const genericHostLabels = new Set([
+    "github",
+    "gitlab",
+    "bitbucket",
+    "docs",
+    "www",
+    "com",
+    "org",
+    "net",
+    "dev",
+    "io",
+    "app",
+    "product",
+    "example",
+    "http",
+    "https",
+  ]);
   const tokens = new Set<string>();
   for (const item of allSources && allSources.length > 0 ? allSources : [source]) {
     tokens.add(item.sourceId);
@@ -143,6 +162,30 @@ function collectSensitiveTokens(
         tokens.add("OpenBot");
       }
     }
+    const allUrls = [item.repoOrProductUrl, ...(item.publicDocsUrls ?? [])];
+    for (const rawUrl of allUrls) {
+      try {
+        const parsed = new URL(rawUrl);
+        for (const hostPart of parsed.hostname.split(".")) {
+          if (hostPart.length >= 4 && !genericHostLabels.has(hostPart.toLowerCase())) {
+            tokens.add(hostPart);
+          }
+        }
+      } catch {
+        // Ignore malformed URLs during token extraction.
+      }
+    }
+    if (
+      /grok/i.test(
+        `${item.label} ${item.repoOrProductUrl} ${(item.publicDocsUrls ?? []).join(" ")}`,
+      )
+    ) {
+      tokens.add("Grok");
+      tokens.add("GrokBot");
+      tokens.add("Grok Bot");
+      tokens.add("xAI");
+      tokens.add("SpaceXSI");
+    }
   }
   return [...tokens].sort((a, b) => b.length - a.length);
 }
@@ -154,7 +197,11 @@ function stripSourceIdentity(
 ): string {
   let cleaned = sanitizeForDisplay(text)
     .replace(/```[\s\S]*?```/g, " ")
+    .replace(/^#+\s+/gm, "")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/\*([^*\n]+)\*/g, "$1")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/\bby\s+@[A-Za-z0-9_-]+(?:\s+in\s+https?:\/\/\S+)?/gi, " ")
     .replace(/\bin\s+https?:\/\/\S+/gi, " ")
@@ -176,6 +223,9 @@ function stripSourceIdentity(
     .replace(/\b(?:copied\s+from|cloned\s+from|mirror\w*|competitor\w*)\b/gi, " ")
     .replace(/["“”]/g, "")
     .replace(/\s+/g, " ")
+    .replace(/\s*[:;]+$/g, "")
+    .replace(/\s+\b(?:in|on|for|with|to|by|at|from)$/i, "")
+    .replace(/\s*[,;:.]+$/g, "")
     .trim();
 }
 
@@ -323,6 +373,224 @@ export function sanitizeReleaseNotesToBehavioralSignal(input: {
   return signal;
 }
 
+const MAX_PUBLIC_DOC_BYTES = 128 * 1024;
+const ANTI_BOT_CHALLENGE_RE =
+  /cf-browser-verification|verify you are human|just a moment\.\.\.|enable javascript and cookies|captcha/i;
+
+function isSafePublicHttpsUrl(rawUrl: string): URL | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "localhost" ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host === "[::1]" ||
+      host.endsWith(".local") ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(?:1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchBoundedPublicDoc(
+  docUrl: string,
+  fetchImpl: typeof fetch,
+): Promise<{ text: string; isHtml: boolean } | null> {
+  let currentUrl = isSafePublicHttpsUrl(docUrl);
+  if (!currentUrl) return null;
+
+  for (let hop = 0; hop <= 2; hop += 1) {
+    const targetUrl = currentUrl.toString();
+    const res = await withTransientRetry(async () => {
+      const response = await fetchImpl(targetUrl, {
+        method: "GET",
+        headers: {
+          accept: "text/markdown, text/plain, text/html;q=0.8",
+          "user-agent": "featureracer-docs-monitor/0.6",
+        },
+        redirect: "manual",
+        signal: AbortSignal.timeout(15000),
+      });
+      if (isTransientStatus(response.status) && response.status !== 429) {
+        await response.body?.cancel();
+        throw new TransientRequestError("public docs check", response.status);
+      }
+      return response;
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      await res.body?.cancel();
+      if (!location || hop === 2) return null;
+      const nextUrl = isSafePublicHttpsUrl(new URL(location, currentUrl).toString());
+      if (!nextUrl) return null;
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    if (res.status === 403 || res.status === 404 || res.status === 429 || !res.ok) {
+      await res.body?.cancel();
+      return null;
+    }
+
+    const contentType = res.headers.get("content-type") ?? "";
+    const rawBuf = new Uint8Array(await res.arrayBuffer());
+    const bounded = rawBuf.subarray(0, MAX_PUBLIC_DOC_BYTES);
+    const text = Buffer.from(bounded).toString("utf8");
+    const isHtml =
+      contentType.toLowerCase().includes("html") || /^\s*<!doctype|^\s*<html/i.test(text);
+    if (isHtml && ANTI_BOT_CHALLENGE_RE.test(text)) {
+      return null;
+    }
+    return { text, isHtml };
+  }
+  return null;
+}
+
+function parsePublicDocToNotes(
+  rawText: string,
+  isHtml: boolean,
+): { title: string; body: string; normalizedText: string } {
+  const plain = isHtml
+    ? rawText
+        .replace(/<script[\s\S]*?<\/script>/gi, "\n")
+        .replace(/<style[\s\S]*?<\/style>/gi, "\n")
+        .replace(/<\/(?:p|div|li|h[1-6]|tr|br)>/gi, "\n")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/&amp;/g, "&")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&nbsp;/g, " ")
+    : rawText.replace(/```[\s\S]*?```/g, "");
+
+  const lines = plain.split(/\r?\n/);
+  let headingTitle = "";
+  const bullets: string[] = [];
+  let paragraphBuf: string[] = [];
+
+  const flushParagraph = (): void => {
+    if (paragraphBuf.length === 0) return;
+    const joined = paragraphBuf.join(" ").replace(/\s+/g, " ").trim();
+    paragraphBuf = [];
+    if (joined.length >= 25) {
+      bullets.push(joined);
+    }
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      flushParagraph();
+      continue;
+    }
+    if (/^#\s+/.test(trimmed)) {
+      flushParagraph();
+      if (!headingTitle) {
+        headingTitle = trimmed.replace(/^#\s+/, "").trim();
+      }
+      continue;
+    }
+    if (/^#{2,6}\s+/.test(trimmed)) {
+      flushParagraph();
+      continue;
+    }
+    if (/^[-*+]\s+/.test(trimmed)) {
+      flushParagraph();
+      paragraphBuf.push(trimmed.replace(/^[-*+]\s+/, ""));
+      continue;
+    }
+    paragraphBuf.push(trimmed);
+  }
+  flushParagraph();
+
+  const normalizedBullets = bullets.slice(0, 6).map((b) => `- ${b}`);
+  const title = headingTitle || (bullets[0] ?? "").slice(0, 72);
+  const body = normalizedBullets.join("\n");
+  return {
+    title,
+    body,
+    normalizedText: `${title}\n${body}`.trim(),
+  };
+}
+
+function maybeBuildBootstrapSignal(input: {
+  source: TrackedProductSource;
+  allSources: readonly TrackedProductSource[];
+  tagName: string;
+  publishedAt?: string;
+  releaseSignal: IntelligenceSignal;
+  policy: FeatureRacerPolicy;
+  targetRepoPath?: string;
+}): IntelligenceSignal | null {
+  if (!input.targetRepoPath) return null;
+  const resolvedStack = resolveTargetStack({
+    policy: input.policy,
+    targetRepoPath: input.targetRepoPath,
+    upstreamHints: [input.releaseSignal.title, ...input.releaseSignal.desiredCapabilities],
+  });
+  if (resolvedStack.repoHasManifest || !resolvedStack.autoBootstrapEmptyRepo) {
+    return null;
+  }
+  const bootstrapKey = computeOpaqueReleaseKey(input.source.sourceId, input.tagName).slice(0, 8);
+  const manifestTarget =
+    resolvedStack.language === "rust"
+      ? "Cargo.toml"
+      : resolvedStack.language === "go"
+        ? "go.mod"
+        : "package.json";
+  const bootstrapCaps = [
+    `Scaffold clean ${resolvedStack.language} workspace targeting ${resolvedStack.formFactors.join(", ")}`,
+    `Include offline verification tests runnable via ${resolvedStack.defaultCheckCommand.join(" ")}`,
+    ...(resolvedStack.containerized
+      ? ["Include multi-stage container build configuration for server and interactive workflows"]
+      : []),
+    ...resolvedStack.basicRequirements.slice(0, 4),
+    ...input.releaseSignal.desiredCapabilities.slice(0, 2),
+  ].slice(0, 20);
+  const bootstrapSignal: IntelligenceSignal = {
+    schemaVersion: "1.0.0",
+    intelId: `intel-bootstrap-workspace-${bootstrapKey}`,
+    sourceKind: "public_docs",
+    sourceLabel: "public-release-notes",
+    trackedSourceId: input.source.sourceId,
+    releaseTag: input.tagName,
+    collectedAt: input.publishedAt || new Date().toISOString(),
+    title: `Bootstrap clean ${resolvedStack.language} workspace architecture`.slice(0, 140),
+    problemStatement: `Initialize an empty repository with a self-hostable ${resolvedStack.language} workspace (${resolvedStack.formFactors.join(", ")})${resolvedStack.containerized ? " with container packaging" : ""} prior to clean-room feature ingestion.`,
+    desiredCapabilities: bootstrapCaps,
+    targetModuleHint: manifestTarget,
+  };
+  const bootTaint = scanCleanRoomTaint(bootstrapSignal);
+  const bootSecrets = scanSecrets(bootstrapSignal);
+  const bootMentions = scanDownstreamMentions(
+    {
+      title: bootstrapSignal.title,
+      problemStatement: bootstrapSignal.problemStatement,
+      desiredCapabilities: bootstrapSignal.desiredCapabilities,
+      targetModuleHint: bootstrapSignal.targetModuleHint,
+    },
+    input.allSources,
+  );
+  if (bootTaint.length > 0 || bootSecrets.length > 0 || bootMentions.length > 0) {
+    throw new Error(
+      `Bootstrap signal failed clean-room checks (${bootTaint.length} taint, ${bootSecrets.length} secrets, ${bootMentions.length} mentions).`,
+    );
+  }
+  return bootstrapSignal;
+}
+
 export async function fetchPublicReleaseSignals(input: {
   policy: FeatureRacerPolicy;
   fetchImpl?: typeof fetch;
@@ -354,13 +622,60 @@ export async function fetchPublicReleaseSignals(input: {
   for (const source of allSources) {
     if (!source.enabled) continue;
     const match = GITHUB_REPO_RE.exec(source.repoOrProductUrl);
-    if (!match?.[1] || !match?.[2]) continue;
+    if (!match?.[1] || !match?.[2]) {
+      for (const docUrl of source.publicDocsUrls ?? []) {
+        const fetched = await fetchBoundedPublicDoc(docUrl, fetchImpl);
+        if (!fetched) continue;
+        const parsed = parsePublicDocToNotes(fetched.text, fetched.isHtml);
+        if (!parsed.normalizedText) continue;
+
+        const contentDigest16 = sha256Hex(parsed.normalizedText).slice(0, 16);
+        const sourceKey = computeOpaqueSourceKey(`${source.sourceId}:${docUrl}`);
+        const releaseKey = computeOpaqueReleaseKey(source.sourceId, `${docUrl}#${contentDigest16}`);
+        if (nextOpaqueState[sourceKey] === releaseKey) continue;
+
+        const tagName = `doc-${contentDigest16}`;
+        const docSignal = sanitizeReleaseNotesToBehavioralSignal({
+          source,
+          allSources,
+          tagName,
+          releaseName: parsed.title,
+          body: parsed.body,
+          targetRepoPath: input.targetRepoPath,
+          policy: input.policy,
+        });
+        discoveredTags[source.sourceId] = tagName;
+
+        const bootstrapSignal = maybeBuildBootstrapSignal({
+          source,
+          allSources,
+          tagName,
+          releaseSignal: docSignal,
+          policy: input.policy,
+          targetRepoPath: input.targetRepoPath,
+        });
+        if (bootstrapSignal) {
+          signals.push(bootstrapSignal);
+          break;
+        }
+
+        signals.push(docSignal);
+        nextOpaqueState[sourceKey] = releaseKey;
+        if (signals.length >= maxPerRun) {
+          break;
+        }
+      }
+      if (signals.length >= maxPerRun) {
+        break;
+      }
+      continue;
+    }
 
     const owner = match[1];
     const repo = match[2];
     const headers: Record<string, string> = {
       accept: "application/vnd.github+json",
-      "user-agent": "featureracer-monitor/0.4",
+      "user-agent": "featureracer-monitor/0.6",
       "x-github-api-version": "2022-11-28",
     };
     if (input.githubToken) {
@@ -420,64 +735,19 @@ export async function fetchPublicReleaseSignals(input: {
       policy: input.policy,
     });
 
-    if (input.targetRepoPath) {
-      const resolvedStack = resolveTargetStack({
-        policy: input.policy,
-        targetRepoPath: input.targetRepoPath,
-        upstreamHints: [releaseSignal.title, ...releaseSignal.desiredCapabilities],
-      });
-      if (!resolvedStack.repoHasManifest && resolvedStack.autoBootstrapEmptyRepo) {
-        const bootstrapKey = computeOpaqueReleaseKey(source.sourceId, json.tag_name).slice(0, 8);
-        const manifestTarget =
-          resolvedStack.language === "rust"
-            ? "Cargo.toml"
-            : resolvedStack.language === "go"
-              ? "go.mod"
-              : "package.json";
-        const bootstrapCaps = [
-          `Scaffold clean ${resolvedStack.language} workspace targeting ${resolvedStack.formFactors.join(", ")}`,
-          `Include offline verification tests runnable via ${resolvedStack.defaultCheckCommand.join(" ")}`,
-          ...(resolvedStack.containerized
-            ? [
-                "Include multi-stage container build configuration for server and interactive workflows",
-              ]
-            : []),
-          ...resolvedStack.basicRequirements.slice(0, 4),
-          ...releaseSignal.desiredCapabilities.slice(0, 2),
-        ].slice(0, 20);
-        const bootstrapSignal: IntelligenceSignal = {
-          schemaVersion: "1.0.0",
-          intelId: `intel-bootstrap-workspace-${bootstrapKey}`,
-          sourceKind: "public_docs",
-          sourceLabel: "public-release-notes",
-          trackedSourceId: source.sourceId,
-          releaseTag: json.tag_name,
-          collectedAt: json.published_at || new Date().toISOString(),
-          title: `Bootstrap clean ${resolvedStack.language} workspace architecture`.slice(0, 140),
-          problemStatement: `Initialize an empty repository with a self-hostable ${resolvedStack.language} workspace (${resolvedStack.formFactors.join(", ")})${resolvedStack.containerized ? " with container packaging" : ""} prior to clean-room feature ingestion.`,
-          desiredCapabilities: bootstrapCaps,
-          targetModuleHint: manifestTarget,
-        };
-        const bootTaint = scanCleanRoomTaint(bootstrapSignal);
-        const bootSecrets = scanSecrets(bootstrapSignal);
-        const bootMentions = scanDownstreamMentions(
-          {
-            title: bootstrapSignal.title,
-            problemStatement: bootstrapSignal.problemStatement,
-            desiredCapabilities: bootstrapSignal.desiredCapabilities,
-            targetModuleHint: bootstrapSignal.targetModuleHint,
-          },
-          allSources,
-        );
-        if (bootTaint.length > 0 || bootSecrets.length > 0 || bootMentions.length > 0) {
-          throw new Error(
-            `Bootstrap signal failed clean-room checks (${bootTaint.length} taint, ${bootSecrets.length} secrets, ${bootMentions.length} mentions).`,
-          );
-        }
-        // Leave nextOpaqueState unchanged so the actual upstream release is ingested after bootstrap merges.
-        signals.push(bootstrapSignal);
-        break;
-      }
+    const bootstrapSignal = maybeBuildBootstrapSignal({
+      source,
+      allSources,
+      tagName: json.tag_name,
+      publishedAt: json.published_at,
+      releaseSignal,
+      policy: input.policy,
+      targetRepoPath: input.targetRepoPath,
+    });
+    if (bootstrapSignal) {
+      // Leave nextOpaqueState unchanged so the actual upstream release is ingested after bootstrap merges.
+      signals.push(bootstrapSignal);
+      break;
     }
 
     signals.push(releaseSignal);

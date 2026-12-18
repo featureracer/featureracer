@@ -2,6 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type {
   FeatureRacerPolicy,
+  MobileFramework,
   StackLanguage,
   TargetFormFactor,
   TargetProjectPolicy,
@@ -26,6 +27,7 @@ export type ResolvedTargetStack = {
   ext: string;
   defaultCheckCommand: string[];
   formFactors: TargetFormFactor[];
+  mobileFramework?: MobileFramework;
   containerized: boolean;
   basicRequirements: string[];
   autoBootstrapEmptyRepo: boolean;
@@ -144,6 +146,9 @@ function inferFormFactors(
   if (/\b(cli|command-line|subcommand)\b/i.test(combined)) {
     factors.push("cli");
   }
+  if (/\b(mobile|ios|android|phone)\b/i.test(combined)) {
+    factors.push("mobile");
+  }
   if (factors.length === 1) {
     if (cfg.containerized) {
       factors.push("server", "cli");
@@ -204,6 +209,10 @@ export function resolveTargetStack(input?: {
           ? "crates/app-core/src"
           : "src");
 
+  const formFactors = inferFormFactors(cfg, basicRequirements, upstreamHints);
+  const mobileFramework =
+    cfg.mobileFramework ?? (formFactors.includes("mobile") ? "react_native" : undefined);
+
   return {
     language,
     resolutionSource,
@@ -211,7 +220,8 @@ export function resolveTargetStack(input?: {
     moduleDir,
     ext: EXT_BY_LANGUAGE[language],
     defaultCheckCommand: [...CHECK_COMMAND_BY_LANGUAGE[language]],
-    formFactors: inferFormFactors(cfg, basicRequirements, upstreamHints),
+    formFactors,
+    ...(mobileFramework ? { mobileFramework } : {}),
     containerized: cfg.containerized,
     basicRequirements: [...basicRequirements],
     autoBootstrapEmptyRepo: cfg.autoBootstrapEmptyRepo,

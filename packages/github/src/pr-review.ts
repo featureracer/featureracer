@@ -255,7 +255,7 @@ async function runCheckCommand(
   const start = Date.now();
   try {
     const extraEnv =
-      binary === "cargo"
+      binary === "cargo" || existsSync(join(workspacePath, "Cargo.toml"))
         ? { CARGO_TARGET_DIR: join(tmpdir(), "featureracer-cargo-target") }
         : undefined;
     const { stdout, stderr } = await execFileAsync(binary, args, {
@@ -602,7 +602,11 @@ export async function reviewAndFixPullRequest(input: {
     if (violations.length === 0) {
       const runAllChecks = async (): Promise<CheckExecution[]> => {
         const list: CheckExecution[] = [];
-        for (const cmd of policy.verification.requiredChecks) {
+        const allChecks = [
+          ...policy.verification.requiredChecks,
+          ...(policy.verification.e2eChecks ?? []),
+        ];
+        for (const cmd of allChecks) {
           list.push(await runCheckCommand(repoDir, cmd, policy.verification.checkTimeoutMs));
         }
         return list;

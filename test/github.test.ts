@@ -1178,6 +1178,59 @@ test("scoped GitHub App auth, opaque upstream state, Rust barrel conflicts, and 
     } finally {
       rmSync(emptyRepoDir, { recursive: true, force: true });
     }
+
+    // 7. Closed-source publicDocsUrls monitoring strips brand/markdown cleanly and deduplicates via opaque state
+    const docsPolicy = structuredClone(monitorPolicy);
+    docsPolicy.intake.trackedSources = [
+      {
+        sourceId: "ref-cloud-desk",
+        label: "Grok Bot",
+        repoOrProductUrl: "https://grok.com/product/bot",
+        licenseClass: "proprietary_or_other",
+        spdxLicense: "NOASSERTION",
+        ingestionMode: "public_behavioral_only",
+        enabled: true,
+        publicDocsUrls: ["https://docs.grok.com/grok-bot/vault.md"],
+      },
+    ];
+    const docsFetch: typeof fetch = async () =>
+      new Response(
+        [
+          "# Vault and secure sign-in",
+          "",
+          "Keep passwords and API keys out of chat with **Grok Bot** on xAI cloud.",
+          "",
+          "- Store logins, cards, and contact details securely in Vault for Grok Bot.",
+          "- Fill saved credentials by reference without revealing plaintext secrets.",
+        ].join("\n"),
+        { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } },
+      );
+
+    const docsFirst = await fetchPublicReleaseSignals({
+      policy: docsPolicy,
+      targetRepoPath: rustRepoStub,
+      maxReleasesPerRun: 1,
+      fetchImpl: docsFetch,
+    });
+    assert.equal(docsFirst.signals.length, 1);
+    const docsText = JSON.stringify({
+      title: docsFirst.signals[0]?.title,
+      problem: docsFirst.signals[0]?.problemStatement,
+      caps: docsFirst.signals[0]?.desiredCapabilities,
+      hint: docsFirst.signals[0]?.targetModuleHint,
+    });
+    assert.equal(/grok|xai|spacexsi|\*\*|https?:\/\//i.test(docsText), false);
+    assert.match(docsFirst.signals[0]?.targetModuleHint ?? "", /^crates\/lhb-core\/src\/.+\.rs$/);
+    assert.equal(Object.keys(docsFirst.nextOpaqueState).length, 1);
+
+    const docsSecond = await fetchPublicReleaseSignals({
+      policy: docsPolicy,
+      opaqueSeenState: docsFirst.nextOpaqueState,
+      targetRepoPath: rustRepoStub,
+      maxReleasesPerRun: 1,
+      fetchImpl: docsFetch,
+    });
+    assert.equal(docsSecond.signals.length, 0);
   } finally {
     rmSync(rustRepoStub, { recursive: true, force: true });
   }

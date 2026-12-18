@@ -46,13 +46,16 @@ export type PrAutomationPolicy = {
 
 export type StackLanguage = "rust" | "go" | "zig" | "typescript" | "javascript" | "python";
 
-export type TargetFormFactor = "cli" | "tui" | "server" | "desktop" | "library" | "web";
+export type TargetFormFactor = "cli" | "tui" | "server" | "desktop" | "library" | "web" | "mobile";
+
+export type MobileFramework = "react_native" | "native_swift_kotlin" | "flutter";
 
 export type TargetProjectPolicy = {
   stackResolutionMode: "explicit" | "infer_if_empty";
   primaryLanguage?: StackLanguage;
   languagePreference: StackLanguage[];
   formFactors?: TargetFormFactor[];
+  mobileFramework?: MobileFramework;
   containerized: boolean;
   basicRequirements?: string[];
   moduleDir?: string;
@@ -88,6 +91,9 @@ export type FeatureRacerPolicy = {
     maxDiffBytes: number;
     forbiddenPathPrefixes: string[];
     requiredChecks: string[][];
+    e2eChecks?: string[][];
+    requireTestsInPatch?: boolean;
+    forbidPlaceholders?: boolean;
     checkTimeoutMs: number;
   };
   github: {
