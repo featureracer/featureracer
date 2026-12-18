@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -7,22 +8,31 @@ import { join } from "node:path";
 import test from "node:test";
 import type { FeatureRacerPolicy, IntelligenceSignal } from "@featureracer/core";
 import {
+  buildSignalFromIssue,
+  classifyIssueReport,
+  computeOpaqueReleaseKey,
+  computeOpaqueSourceKey,
   computeWebhookSignature,
   DeliveryDeduplicator,
   DryRunGitHubTransport,
   fetchPublicReleaseSignals,
+  GitHubOperationError,
   type GitHubTransport,
   type IssueCommentEvent,
+  loadOpaqueUpstreamState,
+  mintScopedAppToken,
   parseBotCommand,
   publishBranchFromPatch,
   RestGitHubTransport,
   renderDraftPrBody,
   resolveBarrelExportConflict,
   reviewAndFixPullRequest,
+  revokeAppToken,
   runEngineerAndVerifyPhase,
   runIntakePhase,
   runPublishPhase,
   runSignPhase,
+  saveOpaqueUpstreamState,
   verifyWebhookSignature,
 } from "@featureracer/github";
 import { GitHubBotHandler } from "@featureracer/github-bot/handler";
@@ -909,5 +919,210 @@ test("autonomous PR review resolves barrel conflicts, runs tests, falls back cle
     assert.deepEqual(mockMerged, []);
   } finally {
     rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("scoped GitHub App auth, opaque upstream state, Rust barrel conflicts, and issue intake work end-to-end", async () => {
+  // 1. Scoped GitHub App JWT + mint + revoke + GitHubOperationError without raw body leak
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  });
+  let mintPayload = "";
+  const mintedToken = await mintScopedAppToken({
+    appId: 12345,
+    installationId: 67890,
+    repositoryId: 999,
+    permissions: { pull_requests: "write", contents: "read" },
+    privateKeyPem: privateKey,
+    fetchImpl: async (_url, init) => {
+      mintPayload = String(init?.body ?? "");
+      assert.equal(init?.redirect, "error");
+      return new Response(JSON.stringify({ token: "app-scoped-token" }), { status: 201 });
+    },
+  });
+  assert.equal(mintedToken, "app-scoped-token");
+  assert.deepEqual(JSON.parse(mintPayload), {
+    repository_ids: [999],
+    permissions: { pull_requests: "write", contents: "read" },
+  });
+
+  await assert.rejects(
+    () =>
+      mintScopedAppToken({
+        appId: 12345,
+        installationId: 67890,
+        repositoryId: 999,
+        permissions: { pull_requests: "write" },
+        privateKeyPem: privateKey,
+        fetchImpl: async () => new Response("SENSITIVE_UPSTREAM_BODY", { status: 403 }),
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof GitHubOperationError);
+      assert.equal(err.status, 403);
+      assert.equal(err.message.includes("SENSITIVE_UPSTREAM_BODY"), false);
+      return true;
+    },
+  );
+  await revokeAppToken("app-scoped-token", {
+    fetchImpl: async () => new Response(null, { status: 204 }),
+  });
+
+  // 2. Opaque refs/featureracer/state ledger round-trip & hex-only validation
+  const stateRoot = mkdtempSync(join(tmpdir(), "featureracer-opaque-state-"));
+  const stateRemote = join(stateRoot, "remote.git");
+  try {
+    mkdirSync(stateRemote, { recursive: true });
+    execFileSync("git", ["init", "--bare", "-b", "main", stateRemote]);
+    assert.deepEqual(
+      loadOpaqueUpstreamState({
+        repository: "littlehelperbot/littlehelperbot",
+        remoteUrl: stateRemote,
+      }),
+      {},
+    );
+    const srcKey = computeOpaqueSourceKey("ref-desktop-agent-hub");
+    const relKey = computeOpaqueReleaseKey("ref-desktop-agent-hub", "v0.92.0");
+    saveOpaqueUpstreamState({
+      repository: "littlehelperbot/littlehelperbot",
+      state: { [srcKey]: relKey },
+      remoteUrl: stateRemote,
+    });
+    const loaded = loadOpaqueUpstreamState({
+      repository: "littlehelperbot/littlehelperbot",
+      remoteUrl: stateRemote,
+    });
+    assert.deepEqual(loaded, { [srcKey]: relKey });
+    const rawStateJson = execFileSync("git", ["show", "refs/featureracer/state:state.json"], {
+      cwd: stateRemote,
+      encoding: "utf8",
+    });
+    assert.equal(/openbot|v0\.92|ref-desktop/i.test(rawStateJson), false);
+  } finally {
+    rmSync(stateRoot, { recursive: true, force: true });
+  }
+
+  // 3. Rust lib.rs pub mod barrel conflict resolution
+  const rustMerged = resolveBarrelExportConflict(
+    [
+      "pub mod runtime;",
+      "<<<<<<< HEAD",
+      "pub mod session_queue;",
+      "=======",
+      "pub mod tool_approval;",
+      ">>>>>>> feat/tool-approval",
+      "",
+    ].join("\n"),
+  );
+  assert.equal(
+    rustMerged,
+    ["pub mod runtime;", "pub mod session_queue;", "pub mod tool_approval;", ""].join("\n"),
+  );
+
+  // 4. Multi-upstream public release sanitizer + opaque deduplication on Rust target repo
+  const rustRepoStub = mkdtempSync(join(tmpdir(), "featureracer-rust-stub-"));
+  try {
+    mkdirSync(join(rustRepoStub, "crates", "lhb-core", "src"), { recursive: true });
+    writeFileSync(join(rustRepoStub, "Cargo.toml"), '[workspace]\nmembers=["crates/lhb-core"]\n');
+    writeFileSync(join(rustRepoStub, "crates", "lhb-core", "src", "lib.rs"), "pub mod runtime;\n");
+
+    const monitorPolicy = structuredClone(DEFAULT_POLICY);
+    monitorPolicy.features.liveCompetitorMonitoring = true;
+    monitorPolicy.intake.trackedSources = [
+      {
+        sourceId: "ref-desktop-agent-hub",
+        label: "OpenBot Desktop Workspace",
+        repoOrProductUrl: "https://github.com/openbot-hub/openbot",
+        licenseClass: "proprietary_or_other",
+        spdxLicense: "PolyForm-Noncommercial-1.0.0",
+        ingestionMode: "public_behavioral_only",
+        enabled: true,
+      },
+      {
+        sourceId: "ref-vm-agent-roster",
+        label: "OpenMausBot VM Roster",
+        repoOrProductUrl: "https://github.com/milind-soni/OpenMausBot",
+        licenseClass: "proprietary_or_other",
+        spdxLicense: "Apache-2.0 AND LicenseRef-Enterprise",
+        ingestionMode: "public_behavioral_only",
+        enabled: true,
+      },
+    ];
+
+    const fakeFetch: typeof fetch = async (url) => {
+      if (String(url).includes("openbot-hub/openbot")) {
+        return new Response(
+          JSON.stringify({
+            tag_name: "v0.92.0",
+            name: "OpenBot v0.92.0",
+            body: [
+              "* Install the latest version when security software blocks the Windows window by @dev1 in https://github.com/openbot-hub/openbot/pull/1",
+              '* Add "Allow for this request" to app tool approval cards by @dev2 in https://github.com/openbot-hub/openbot/pull/2',
+              "* OpenBot v0.92.0 desktop links in OpenBot by @dev3 in https://github.com/openbot-hub/openbot/pull/3",
+            ].join("\n"),
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          tag_name: "mausbot-sdk-v0.2.0-rc.3",
+          name: "MausBot SDK 0.2.0-rc.3",
+          body: [
+            "Use this release candidate with the matching [server source](https://github.com/milind-soni/OpenMausBot/blob/main/docs/platform.md).",
+            "- Create and manage private bots from your own product with MCP, internal rooms and scheduled tasks.",
+          ].join("\n"),
+        }),
+        { status: 200 },
+      );
+    };
+
+    const stageA = await fetchPublicReleaseSignals({
+      policy: monitorPolicy,
+      targetRepoPath: rustRepoStub,
+      maxReleasesPerRun: 1,
+      fetchImpl: fakeFetch,
+    });
+    assert.equal(stageA.signals.length, 1);
+    assert.match(stageA.signals[0]?.targetModuleHint ?? "", /^crates\/lhb-core\/src\/.+\.rs$/);
+    const serializedA = JSON.stringify({
+      title: stageA.signals[0]?.title,
+      problem: stageA.signals[0]?.problemStatement,
+      caps: stageA.signals[0]?.desiredCapabilities,
+      hint: stageA.signals[0]?.targetModuleHint,
+    });
+    assert.equal(/openbot|mausbot|omb|dev1|dev2|v0\.92|https?:\/\//i.test(serializedA), false);
+
+    // Stage B passes opaqueSeenState from Stage A -> skips openbot, ingests OpenMausBot
+    const stageB = await fetchPublicReleaseSignals({
+      policy: monitorPolicy,
+      opaqueSeenState: stageA.nextOpaqueState,
+      targetRepoPath: rustRepoStub,
+      maxReleasesPerRun: 1,
+      fetchImpl: fakeFetch,
+    });
+    assert.equal(stageB.signals.length, 1);
+    assert.equal(stageB.signals[0]?.trackedSourceId, "ref-vm-agent-roster");
+    assert.notEqual(stageB.signals[0]?.targetModuleHint, stageA.signals[0]?.targetModuleHint);
+
+    // 5. Issue intake classifier & revision-bound signal builder
+    const qClass = classifyIssueReport({ title: "How does it run?", body: "Please explain." });
+    assert.equal(qClass.label, "question");
+    assert.equal(qClass.clarify, true);
+
+    const featSignal = buildSignalFromIssue({
+      issue: {
+        number: 12,
+        title: "[feature] Add session heartbeat timer",
+        body: "### What would success look like?\nEmit periodic session heartbeat events with interval checks.",
+      },
+      headCommitSha: "a".repeat(64),
+      targetRepoPath: rustRepoStub,
+    });
+    assert.match(featSignal.targetModuleHint ?? "", /^crates\/lhb-core\/src\/.+\.rs$/);
+    assert.deepEqual(featSignal.constraints, [`baseRevision:${"a".repeat(64)}`]);
+  } finally {
+    rmSync(rustRepoStub, { recursive: true, force: true });
   }
 });

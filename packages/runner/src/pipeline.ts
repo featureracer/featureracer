@@ -352,7 +352,8 @@ export class FeatureRacerPipeline {
     const sandbox = IsolatedSandbox.create(input.targetRepoPath, runId);
 
     try {
-      const agentResult = await registry.execute(provider, {
+      const adapter = registry.get(provider);
+      let agentResult = await registry.execute(provider, {
         runId,
         handoff: input.handoff,
         workspacePath: sandbox.workspacePath,
@@ -368,15 +369,84 @@ export class FeatureRacerPipeline {
         policyDigest: this.policyDigest,
         inputDigests: [verification.specDigest, agentResult.promptDigest],
         outputDigest: digestValue(agentResult),
-        metadata: { changedFiles: agentResult.changedFiles },
+        metadata: { changedFiles: agentResult.changedFiles, attempt: 1 },
       });
 
-      const { receipt, patchText } = await verifyWorkspace({
+      let verificationOut = await verifyWorkspace({
         runId,
         handoff: input.handoff,
         workspacePath: sandbox.workspacePath,
         policy: this.policy,
       });
+
+      const mergedFiles = new Set(agentResult.changedFiles);
+      let totalCostUsd = agentResult.estimatedCostUsd;
+      let totalDurationMs = agentResult.durationMs;
+
+      // Bounded test-driven self-repair loop for paid coding agents within maxBudgetUsd.
+      const maxRepairAttempts = adapter?.isPaid ? 2 : 0;
+      for (let attempt = 1; attempt <= maxRepairAttempts; attempt += 1) {
+        if (verificationOut.receipt.passed) break;
+        const unsafeViolation = verificationOut.receipt.violations.some((v) =>
+          /Protected path|forbidden|Secret|competitor|Symlink|escapes/i.test(v),
+        );
+        if (unsafeViolation) break;
+
+        const repairReq = {
+          runId,
+          handoff: input.handoff,
+          workspacePath: sandbox.workspacePath,
+          policy: this.policy,
+          timeoutMs: this.policy.agents.timeoutMs,
+          repairContext: {
+            attempt,
+            previousSummary: agentResult.summary,
+            failedChecks: verificationOut.receipt.checks
+              .filter((c) => !c.passed)
+              .map((c) => ({
+                command: c.command,
+                exitCode: c.exitCode,
+                outputSnippet: c.outputSnippet,
+              })),
+            violations: verificationOut.receipt.violations,
+          },
+        };
+        const nextCost = adapter ? adapter.estimateCostUsd(repairReq) : 0;
+        if (totalCostUsd + nextCost > this.policy.agents.maxBudgetUsd) break;
+
+        const repairResult = await registry.execute(provider, repairReq);
+        for (const changed of repairResult.changedFiles) {
+          mergedFiles.add(changed);
+        }
+        totalCostUsd += repairResult.estimatedCostUsd;
+        totalDurationMs += repairResult.durationMs;
+        agentResult = {
+          ...repairResult,
+          changedFiles: [...mergedFiles],
+          estimatedCostUsd: totalCostUsd,
+          durationMs: totalDurationMs,
+        };
+
+        this.ledger.append({
+          runId,
+          stage: "agent_executed",
+          outcome: "passed",
+          actor: `${agentResult.provider}:${agentResult.model}`,
+          policyDigest: this.policyDigest,
+          inputDigests: [verification.specDigest, agentResult.promptDigest],
+          outputDigest: digestValue(agentResult),
+          metadata: { changedFiles: agentResult.changedFiles, attempt: attempt + 1, repair: true },
+        });
+
+        verificationOut = await verifyWorkspace({
+          runId,
+          handoff: input.handoff,
+          workspacePath: sandbox.workspacePath,
+          policy: this.policy,
+        });
+      }
+
+      const { receipt, patchText } = verificationOut;
 
       this.ledger.append({
         runId,

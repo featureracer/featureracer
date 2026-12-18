@@ -7,14 +7,19 @@ import {
 } from "@featureracer/core";
 import {
   type ActionContext,
+  buildSignalFromIssue,
+  classifyIssueReport,
   DryRunGitHubTransport,
   fetchPublicReleaseSignals,
+  loadOpaqueUpstreamState,
   RestGitHubTransport,
   reviewOpenPullRequests,
   runEngineerAndVerifyPhase,
   runIntakePhase,
   runPublishPhase,
   runSignPhase,
+  saveOpaqueUpstreamState,
+  withScopedAppToken,
 } from "@featureracer/github";
 import { DEFAULT_POLICY, loadPolicyFromFile, parsePolicy } from "@featureracer/policy";
 
@@ -151,16 +156,30 @@ async function runAction(): Promise<void> {
       const seenTags = seenTagsRaw
         ? (JSON.parse(seenTagsRaw) as Record<string, string>)
         : undefined;
+      const token = optionalInput("github-token");
+      const opaqueSeenState = loadOpaqueUpstreamState({
+        repository: ctx.repository,
+        githubToken: token,
+        seedStateJson: optionalInput("upstream-state-json"),
+      });
       const monitored = await fetchPublicReleaseSignals({
         policy,
         seenTags,
-        githubToken: optionalInput("github-token"),
+        opaqueSeenState,
+        targetRepoPath: optionalInput("target-repo") || process.cwd(),
+        maxReleasesPerRun: 1,
+        githubToken: token,
       });
       if (monitored.signals.length === 0) {
-        appendFileSync(outputPath, "has_signal=false\npacket=\n");
+        appendFileSync(outputPath, "has_signal=false\npacket=\nnext_upstream_state=\n");
         return;
       }
-      signals = monitored.signals;
+      const packet = runIntakePhase({ ctx, policy, signals: monitored.signals });
+      appendFileSync(
+        outputPath,
+        `has_signal=true\npacket=${packet}\nnext_upstream_state=${JSON.stringify(monitored.nextOpaqueState)}\n`,
+      );
+      return;
     } else if (signalJson) {
       signals = toSignalArray(decodeJsonOrBase64(signalJson));
     } else if (signalPath) {
@@ -210,58 +229,166 @@ async function runAction(): Promise<void> {
 
   if (phase === "publish") {
     const token = optionalInput("github-token");
-    const transport =
-      policy.features.productionRepoWrites && token
-        ? new RestGitHubTransport({ policy, token })
-        : new DryRunGitHubTransport(policy);
     const rawPublicKey = optionalInput("public-key");
-    const pr = await runPublishPhase({
-      ctx,
-      policy,
-      verificationPacket: requiredInput("packet"),
-      transport,
-      publicKeyPem: rawPublicKey ? decodePemOrBase64(rawPublicKey) : undefined,
-      targetRepoPath: optionalInput("target-repo") || process.cwd(),
-      githubToken: token,
-    });
-    appendFileSync(outputPath, `pr_url=${pr.url}\npr_number=${pr.number}\n`);
+    const targetRepoPath = optionalInput("target-repo") || process.cwd();
+    const rawAppId = optionalInput("app-id");
+    const rawAppKey = optionalInput("app-private-key");
+
+    const runWithTransport = async (
+      transport: DryRunGitHubTransport | RestGitHubTransport,
+      gitToken?: string,
+    ) => {
+      const pr = await runPublishPhase({
+        ctx,
+        policy,
+        verificationPacket: requiredInput("packet"),
+        transport,
+        publicKeyPem: rawPublicKey ? decodePemOrBase64(rawPublicKey) : undefined,
+        targetRepoPath,
+        githubToken: gitToken,
+      });
+      const nextStateRaw = optionalInput("next-upstream-state")?.trim();
+      if (nextStateRaw && transport.mode === "live" && gitToken) {
+        saveOpaqueUpstreamState({
+          repository: ctx.repository,
+          state: JSON.parse(nextStateRaw) as Record<string, string>,
+          githubToken: gitToken,
+        });
+      }
+      appendFileSync(outputPath, `pr_url=${pr.url}\npr_number=${pr.number}\n`);
+    };
+
+    if (policy.features.productionRepoWrites && rawAppId && rawAppKey) {
+      const appId = Number.parseInt(rawAppId, 10);
+      await withScopedAppToken(
+        {
+          appId,
+          privateKeyPem: decodePemOrBase64(rawAppKey),
+          repository: ctx.repository,
+          permissions: { pull_requests: "write", contents: token ? "read" : "write" },
+        },
+        async (appToken) => {
+          const transport = new RestGitHubTransport({ policy, token: appToken });
+          // Split Git branch push onto workflow github-token when provided so App keeps minimal PR scope.
+          if (token) {
+            await runWithTransport(transport, token);
+          } else {
+            await runWithTransport(transport, appToken);
+          }
+        },
+      );
+    } else {
+      const transport =
+        policy.features.productionRepoWrites && token
+          ? new RestGitHubTransport({ policy, token })
+          : new DryRunGitHubTransport(policy);
+      await runWithTransport(transport, token);
+    }
     return;
   }
 
   if (phase === "review") {
     const token = optionalInput("github-token");
     const reviewerToken = optionalInput("reviewer-token");
-    const transport =
-      policy.features.productionRepoWrites && token
-        ? new RestGitHubTransport({ policy, token, reviewerToken })
-        : new DryRunGitHubTransport(policy);
-
     const rawPrNumber = optionalInput("pr-number")?.trim();
     const prNumber = rawPrNumber ? Number.parseInt(rawPrNumber, 10) : undefined;
     if (rawPrNumber && (!Number.isInteger(prNumber) || (prNumber ?? 0) < 1)) {
       throw new Error(`Invalid pr-number "${rawPrNumber}".`);
     }
-
     const branchPrefixInput = optionalInput("branch-prefix");
     const branchPrefix =
       branchPrefixInput !== undefined ? branchPrefixInput.trim() : "featureracer/";
+    const targetRepoPath = optionalInput("target-repo") || process.cwd();
+    const rawAppId = optionalInput("app-id");
+    const rawAppKey = optionalInput("app-private-key");
 
-    const outcomes = await reviewOpenPullRequests({
-      repository: ctx.repository,
-      policy,
-      transport,
-      targetRepoPath: optionalInput("target-repo") || process.cwd(),
-      prNumber,
-      branchPrefix,
-      githubToken: token,
-    });
-    appendFileSync(outputPath, `review_summary=${JSON.stringify(outcomes)}\n`);
-    const failed = outcomes.filter((o) => !o.passed);
-    if (failed.length > 0) {
-      throw new Error(
-        `Automated PR review failed on PR(s): ${failed.map((f) => `#${f.prNumber}`).join(", ")}`,
+    const runReview = async (transport: DryRunGitHubTransport | RestGitHubTransport) => {
+      const outcomes = await reviewOpenPullRequests({
+        repository: ctx.repository,
+        policy,
+        transport,
+        targetRepoPath,
+        prNumber,
+        branchPrefix,
+        githubToken: token,
+      });
+      appendFileSync(outputPath, `review_summary=${JSON.stringify(outcomes)}\n`);
+      const failed = outcomes.filter((o) => !o.passed);
+      if (failed.length > 0) {
+        throw new Error(
+          `Automated PR review failed on PR(s): ${failed.map((f) => `#${f.prNumber}`).join(", ")}`,
+        );
+      }
+    };
+
+    if (policy.features.productionRepoWrites && rawAppId && rawAppKey && !reviewerToken && token) {
+      const appId = Number.parseInt(rawAppId, 10);
+      await withScopedAppToken(
+        {
+          appId,
+          privateKeyPem: decodePemOrBase64(rawAppKey),
+          repository: ctx.repository,
+          permissions: { pull_requests: "write" },
+        },
+        async (appReviewerToken) => {
+          await runReview(
+            new RestGitHubTransport({ policy, token, reviewerToken: appReviewerToken }),
+          );
+        },
       );
+    } else {
+      const transport =
+        policy.features.productionRepoWrites && token
+          ? new RestGitHubTransport({ policy, token, reviewerToken })
+          : new DryRunGitHubTransport(policy);
+      await runReview(transport);
     }
+    return;
+  }
+
+  if (phase === "app-check") {
+    const appId = Number.parseInt(requiredInput("app-id"), 10);
+    const privateKeyPem = decodePemOrBase64(requiredInput("app-private-key"));
+    await withScopedAppToken(
+      {
+        appId,
+        privateKeyPem,
+        repository: ctx.repository,
+        permissions: { metadata: "read" },
+      },
+      async () => undefined,
+    );
+    return;
+  }
+
+  if (phase === "issue-intake") {
+    const issueTitle = requiredInput("issue-title");
+    const issueBody = optionalInput("issue-body") ?? "";
+    const issueNumRaw = optionalInput("issue-number");
+    const issueNumber = issueNumRaw ? Number.parseInt(issueNumRaw, 10) : 0;
+    const targetRepoPath = optionalInput("target-repo") || process.cwd();
+    const headCommitSha = process.env.GITHUB_SHA || "0".repeat(40);
+    const classification = classifyIssueReport(
+      { number: issueNumber, title: issueTitle, body: issueBody },
+      policy.intake.trackedSources,
+    );
+    if (classification.clarify) {
+      appendFileSync(
+        outputPath,
+        `issue_label=${classification.label}\nissue_clarify=true\nhas_signal=false\nsignal_json=\n`,
+      );
+      return;
+    }
+    const signal = buildSignalFromIssue({
+      issue: { number: issueNumber, title: issueTitle, body: issueBody },
+      headCommitSha,
+      targetRepoPath,
+      trackedSources: policy.intake.trackedSources,
+    });
+    appendFileSync(
+      outputPath,
+      `issue_label=${classification.label}\nissue_clarify=false\nhas_signal=true\nsignal_json=${JSON.stringify(signal)}\n`,
+    );
     return;
   }
 

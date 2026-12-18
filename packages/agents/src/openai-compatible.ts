@@ -13,12 +13,36 @@ export type FileEditProposal = {
 };
 
 export type WorkspaceContextSummary = {
+  language: "rust" | "javascript" | "unknown";
   files: string[];
   excerpts: Record<string, string>;
 };
 
-const SKIP_DIRS = new Set([".git", "node_modules", "dist", "coverage"]);
-const EXCERPT_PATHS = ["package.json", "src/index.js", "src/index.ts"];
+const SKIP_DIRS = new Set([".git", "node_modules", "dist", "coverage", "target"]);
+const EXCERPT_PATHS = [
+  "Cargo.toml",
+  "crates/lhb-core/Cargo.toml",
+  "crates/lhb-core/src/lib.rs",
+  "src/lib.rs",
+  "src/main.rs",
+  "package.json",
+  "src/index.js",
+  "src/index.ts",
+];
+
+/**
+ * Strips optional markdown code fences and parses a coding agent's FileEditProposal JSON.
+ */
+export function parseEditProposalJson(rawText: string): FileEditProposal {
+  const trimmed = rawText.trim();
+  const fencedMatch = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(trimmed);
+  const candidate = fencedMatch?.[1] ? fencedMatch[1].trim() : trimmed;
+  const parsed = JSON.parse(candidate) as FileEditProposal;
+  if (!parsed || typeof parsed.summary !== "string" || !Array.isArray(parsed.files)) {
+    throw new Error("Invalid edit proposal JSON from model provider.");
+  }
+  return parsed;
+}
 
 /**
  * Collects a bounded, secret-free summary of target workspace files for coding agents.
@@ -66,7 +90,14 @@ export function collectWorkspaceContext(workspacePath: string): WorkspaceContext
     }
   }
 
-  return { files, excerpts };
+  const language: WorkspaceContextSummary["language"] =
+    files.includes("Cargo.toml") || files.some((f) => f.endsWith(".rs"))
+      ? "rust"
+      : files.includes("package.json") || files.some((f) => f.endsWith(".js") || f.endsWith(".ts"))
+        ? "javascript"
+        : "unknown";
+
+  return { language, files, excerpts };
 }
 
 export function applyWorkspaceEdits(
@@ -145,7 +176,14 @@ export class OpenAICompatibleAdapter implements CodingAgentAdapter {
         response_format: { type: "json_object" },
         messages: [
           { role: "system", content: prompt.text },
-          { role: "user", content: JSON.stringify({ spec: request.handoff.spec, workspace }) },
+          {
+            role: "user",
+            content: JSON.stringify({
+              spec: request.handoff.spec,
+              workspace,
+              ...(request.repairContext ? { repairContext: request.repairContext } : {}),
+            }),
+          },
         ],
       }),
       signal: AbortSignal.timeout(request.timeoutMs),
@@ -166,10 +204,7 @@ export class OpenAICompatibleAdapter implements CodingAgentAdapter {
       throw new Error("OpenAI-compatible response missing message content.");
     }
 
-    const proposal = JSON.parse(content) as FileEditProposal;
-    if (!proposal || typeof proposal.summary !== "string" || !Array.isArray(proposal.files)) {
-      throw new Error("Invalid edit proposal JSON from OpenAI-compatible provider.");
-    }
+    const proposal = parseEditProposalJson(content);
 
     const changedFiles = applyWorkspaceEdits(request.workspacePath, proposal.files);
     return {

@@ -3,7 +3,17 @@ import { cpSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const SAFE_SANDBOX_ENV_KEYS = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "NODE_ENV"] as const;
+const SAFE_SANDBOX_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "LANG",
+  "LC_ALL",
+  "NODE_ENV",
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "RUST_BACKTRACE",
+] as const;
 
 export function createSanitizedEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};

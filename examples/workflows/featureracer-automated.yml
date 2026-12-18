@@ -31,7 +31,7 @@ on:
         description: Poll public release notes when features.liveCompetitorMonitoring is enabled
         default: "false"
   schedule:
-    - cron: "0 6 * * 1"
+    - cron: "0 6 * * *"
 
 # Empty top-level permissions; each job requests only the minimum scope required.
 permissions: {}
@@ -46,9 +46,11 @@ jobs:
     outputs:
       has_signal: ${{ steps.intake.outputs.has_signal }}
       packet: ${{ steps.intake.outputs.packet }}
+      next_upstream_state: ${{ steps.intake.outputs.next_upstream_state }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - id: intake
         uses: ./
@@ -61,6 +63,7 @@ jobs:
           capability-items: ${{ inputs.capability-items }}
           target-module: ${{ inputs.target-module }}
           monitor: ${{ github.event_name == 'schedule' && 'true' || inputs.monitor }}
+          upstream-state-json: ${{ vars.FEATURERACER_UPSTREAM_STATE }}
           github-token: ${{ github.token }}
 
   sign:
@@ -135,6 +138,9 @@ jobs:
           policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}
           packet: ${{ needs.engineer.outputs.packet }}
           public-key: ${{ vars.FEATURERACER_SIGNING_PUBLIC_KEY }}
+          next-upstream-state: ${{ needs.intake.outputs.next_upstream_state }}
+          app-id: ${{ vars.FEATURERACER_APP_ID }}
+          app-private-key: ${{ secrets.FEATURERACER_APP_PRIVATE_KEY }}
           github-token: ${{ github.token }}
 
   review:
@@ -165,3 +171,5 @@ jobs:
           pr-number: ${{ inputs.pr-number || needs.publish.outputs.pr_number }}
           github-token: ${{ github.token }}
           reviewer-token: ${{ secrets.FEATURERACER_REVIEWER_TOKEN }}
+          app-id: ${{ vars.FEATURERACER_APP_ID }}
+          app-private-key: ${{ secrets.FEATURERACER_APP_PRIVATE_KEY }}

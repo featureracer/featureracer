@@ -7,7 +7,7 @@ import {
 import {
   applyWorkspaceEdits,
   collectWorkspaceContext,
-  type FileEditProposal,
+  parseEditProposalJson,
 } from "./openai-compatible.ts";
 
 export class AnthropicAdapter implements CodingAgentAdapter {
@@ -67,7 +67,11 @@ export class AnthropicAdapter implements CodingAgentAdapter {
         messages: [
           {
             role: "user",
-            content: JSON.stringify({ spec: request.handoff.spec, workspace }),
+            content: JSON.stringify({
+              spec: request.handoff.spec,
+              workspace,
+              ...(request.repairContext ? { repairContext: request.repairContext } : {}),
+            }),
           },
         ],
       }),
@@ -87,10 +91,7 @@ export class AnthropicAdapter implements CodingAgentAdapter {
       throw new Error("Anthropic response missing text content block.");
     }
 
-    const proposal = JSON.parse(text) as FileEditProposal;
-    if (!proposal || typeof proposal.summary !== "string" || !Array.isArray(proposal.files)) {
-      throw new Error("Invalid edit proposal JSON from Anthropic provider.");
-    }
+    const proposal = parseEditProposalJson(text);
 
     const changedFiles = applyWorkspaceEdits(request.workspacePath, proposal.files);
     return {

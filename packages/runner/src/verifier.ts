@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   assertValidSchema,
@@ -86,9 +87,13 @@ async function runCheckCommand(
   }
   const start = Date.now();
   try {
+    const extraEnv =
+      binary === "cargo"
+        ? { CARGO_TARGET_DIR: join(tmpdir(), "featureracer-cargo-target") }
+        : undefined;
     const { stdout, stderr } = await execFileAsync(binary, args, {
       cwd: workspacePath,
-      env: createSanitizedEnv(),
+      env: createSanitizedEnv(extraEnv),
       timeout: timeoutMs,
       maxBuffer: 512 * 1024,
       encoding: "utf8",

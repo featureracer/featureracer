@@ -8,6 +8,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -23,10 +24,12 @@ import {
 import { evaluatePrAutomation } from "@featureracer/policy";
 import { createSanitizedEnv } from "@featureracer/runner";
 import type { GitHubTransport, PullRequestSummary } from "./client.ts";
+import { GitHubOperationError } from "./transient.ts";
 
 const execFileAsync = promisify(execFile);
 
 const BARREL_EXPORT_LINE_RE = /^export\s+\{[^}]+\}\s+from\s+["'][^"']+["'];?\s*$/;
+const RUST_BARREL_LINE_RE = /^pub\s+(?:mod\s+[a-z_][a-z0-9_]*|use\s+[A-Za-z0-9_:{},\s*]+);\s*$/;
 
 export type PrReviewOutcome = {
   prNumber: number;
@@ -93,10 +96,20 @@ function gitRun(
   );
 }
 
+function isBarrelFilePath(filePath: string): boolean {
+  return (
+    filePath === "src/index.js" ||
+    filePath === "src/index.ts" ||
+    filePath === "src/lib.rs" ||
+    /^crates\/[^/]+\/src\/lib\.rs$/.test(filePath)
+  );
+}
+
 /**
- * Resolves simple merge/rebase conflicts in barrel index files (`src/index.js` / `src/index.ts`)
- * strictly when every non-empty non-marker line is a valid named re-export statement.
- * Returns null if any line does not match, failing closed on arbitrary code conflicts.
+ * Resolves simple merge/rebase conflicts in JS/TS barrel index files (`src/index.js` / `src/index.ts`)
+ * or Rust library root files (`src/lib.rs` / `crates/<crate>/src/lib.rs`) strictly when every
+ * non-empty non-marker line is a valid export/module declaration of the same language.
+ * Returns null if any line does not match or languages mix, failing closed on arbitrary conflicts.
  */
 export function resolveBarrelExportConflict(conflictedText: string): string | null {
   const lines = conflictedText.split(/\r?\n/);
@@ -114,6 +127,7 @@ export function resolveBarrelExportConflict(conflictedText: string): string | nu
   const collected: string[] = [];
   const seen = new Set<string>();
   let inDiff3Base = false;
+  let detectedKind: "js" | "rust" | null = null;
 
   for (const rawLine of lines) {
     if (rawLine.startsWith("<<<<<<<") || rawLine.startsWith(">>>>>>>")) {
@@ -136,9 +150,21 @@ export function resolveBarrelExportConflict(conflictedText: string): string | nu
     if (!trimmed) {
       continue;
     }
-    if (!BARREL_EXPORT_LINE_RE.test(trimmed)) {
+
+    let kind: "js" | "rust";
+    if (BARREL_EXPORT_LINE_RE.test(trimmed)) {
+      kind = "js";
+    } else if (RUST_BARREL_LINE_RE.test(trimmed)) {
+      kind = "rust";
+    } else {
       return null;
     }
+
+    if (detectedKind && detectedKind !== kind) {
+      return null;
+    }
+    detectedKind = kind;
+
     const normalized = trimmed.endsWith(";") ? trimmed : `${trimmed};`;
     if (!seen.has(normalized)) {
       seen.add(normalized);
@@ -150,58 +176,71 @@ export function resolveBarrelExportConflict(conflictedText: string): string | nu
 }
 
 /**
- * Adds missing `export { fn } from "./mod.js";` lines in `src/index.js` when PR test files
- * import newly exported runtime functions from `../src/index.js`.
+ * Adds missing JS `export { fn } from "./mod.js";` or Rust `pub mod <name>;` declarations
+ * when newly added runtime modules are omitted from their sibling barrel file.
  */
 export function autoRepairMissingBarrelExports(
   repoDir: string,
   changedPaths: readonly string[],
 ): boolean {
-  const indexPath = join(repoDir, "src", "index.js");
-  if (!existsSync(indexPath)) {
-    return false;
-  }
-  const testDir = join(repoDir, "test");
-  let testImportsText = "";
-  if (existsSync(testDir)) {
-    for (const file of readdirSync(testDir)) {
-      if (file.endsWith(".js") || file.endsWith(".mjs") || file.endsWith(".ts")) {
-        testImportsText += `\n${readFileSync(join(testDir, file), "utf8")}`;
-      }
-    }
-  }
-
-  let currentIndex = readFileSync(indexPath, "utf8");
   let updated = false;
 
-  for (const relPath of changedPaths) {
-    if (!relPath.startsWith("src/") || relPath === "src/index.js" || !relPath.endsWith(".js")) {
-      continue;
+  const indexPath = join(repoDir, "src", "index.js");
+  if (existsSync(indexPath)) {
+    const testDir = join(repoDir, "test");
+    let testImportsText = "";
+    if (existsSync(testDir)) {
+      for (const file of readdirSync(testDir)) {
+        if (file.endsWith(".js") || file.endsWith(".mjs") || file.endsWith(".ts")) {
+          testImportsText += `\n${readFileSync(join(testDir, file), "utf8")}`;
+        }
+      }
     }
-    const absModule = join(repoDir, relPath);
-    if (!existsSync(absModule)) continue;
-    const moduleText = readFileSync(absModule, "utf8");
-    const moduleRelImport = `./${relPath.slice("src/".length)}`;
 
-    const fnMatches = moduleText.matchAll(
-      /export\s+(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g,
-    );
-    for (const match of fnMatches) {
-      const symbolName = match[1];
-      if (!symbolName) continue;
-      if (currentIndex.includes(symbolName)) continue;
-      const importNeeded =
-        testImportsText.includes(symbolName) && testImportsText.includes("src/index.js");
-      if (!importNeeded) continue;
-      const exportLine = `export { ${symbolName} } from "${moduleRelImport}";`;
-      currentIndex = `${currentIndex.trimEnd()}\n${exportLine}\n`;
+    let currentIndex = readFileSync(indexPath, "utf8");
+    for (const relPath of changedPaths) {
+      if (!relPath.startsWith("src/") || relPath === "src/index.js" || !relPath.endsWith(".js")) {
+        continue;
+      }
+      const absModule = join(repoDir, relPath);
+      if (!existsSync(absModule)) continue;
+      const moduleText = readFileSync(absModule, "utf8");
+      const moduleRelImport = `./${relPath.slice("src/".length)}`;
+
+      const fnMatches = moduleText.matchAll(
+        /export\s+(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g,
+      );
+      for (const match of fnMatches) {
+        const symbolName = match[1];
+        if (!symbolName || currentIndex.includes(symbolName)) continue;
+        const importNeeded =
+          testImportsText.includes(symbolName) && testImportsText.includes("src/index.js");
+        if (!importNeeded) continue;
+        const exportLine = `export { ${symbolName} } from "${moduleRelImport}";`;
+        currentIndex = `${currentIndex.trimEnd()}\n${exportLine}\n`;
+        updated = true;
+      }
+    }
+    if (updated) {
+      writeFileSync(indexPath, currentIndex, "utf8");
+    }
+  }
+
+  for (const relPath of changedPaths) {
+    const rustModMatch = /^(?:crates\/([^/]+)\/)?src\/([a-z_][a-z0-9_]*)\.rs$/.exec(relPath);
+    if (!rustModMatch || rustModMatch[2] === "lib" || rustModMatch[2] === "main") continue;
+    const modName = rustModMatch[2];
+    const libRel = rustModMatch[1] ? `crates/${rustModMatch[1]}/src/lib.rs` : "src/lib.rs";
+    const libAbs = join(repoDir, libRel);
+    if (!existsSync(libAbs)) continue;
+    const libText = readFileSync(libAbs, "utf8");
+    const modDecl = `pub mod ${modName};`;
+    if (!libText.includes(modDecl)) {
+      writeFileSync(libAbs, `${libText.trimEnd()}\n${modDecl}\n`, "utf8");
       updated = true;
     }
   }
 
-  if (updated) {
-    writeFileSync(indexPath, currentIndex, "utf8");
-  }
   return updated;
 }
 
@@ -222,9 +261,13 @@ async function runCheckCommand(
   }
   const start = Date.now();
   try {
+    const extraEnv =
+      binary === "cargo"
+        ? { CARGO_TARGET_DIR: join(tmpdir(), "featureracer-cargo-target") }
+        : undefined;
     const { stdout, stderr } = await execFileAsync(binary, args, {
       cwd: workspacePath,
-      env: createSanitizedEnv(),
+      env: createSanitizedEnv(extraEnv),
       timeout: timeoutMs,
       maxBuffer: 512 * 1024,
       encoding: "utf8",
@@ -288,8 +331,16 @@ function auditPullRequestDiff(input: {
     violations.push(`PR metadata disallowed competitor/copy mention (${mention.rule})`);
   }
 
+  let diffBase = baseRefName;
+  try {
+    const resolvedMergeBase = gitRun(repoDir, ["merge-base", baseRefName, "HEAD"]).trim();
+    if (resolvedMergeBase) diffBase = resolvedMergeBase;
+  } catch {
+    // Fallback to baseRefName directly if merge-base cannot be computed.
+  }
+
   const nameStatus = parseDiffNameStatus(
-    gitRun(repoDir, ["diff", "--name-status", `${baseRefName}..HEAD`]),
+    gitRun(repoDir, ["diff", "--name-status", `${diffBase}..HEAD`]),
   );
   const changedPaths = nameStatus.map((item) => item.path);
 
@@ -303,12 +354,7 @@ function auditPullRequestDiff(input: {
     );
   }
 
-  const rawDiff = gitRun(repoDir, [
-    "diff",
-    "--no-ext-diff",
-    "--no-textconv",
-    `${baseRefName}..HEAD`,
-  ]);
+  const rawDiff = gitRun(repoDir, ["diff", "--no-ext-diff", "--no-textconv", `${diffBase}..HEAD`]);
   const diffBytes = Buffer.byteLength(rawDiff, "utf8");
   if (diffBytes > policy.verification.maxDiffBytes) {
     violations.push(
@@ -497,8 +543,7 @@ export async function reviewAndFixPullRequest(input: {
             const unmergedRaw = gitRun(repoDir, ["diff", "--name-only", "--diff-filter=U"]).trim();
             const unmergedFiles = unmergedRaw ? unmergedRaw.split("\n").map((s) => s.trim()) : [];
             const allBarrel =
-              unmergedFiles.length > 0 &&
-              unmergedFiles.every((f) => f === "src/index.js" || f === "src/index.ts");
+              unmergedFiles.length > 0 && unmergedFiles.every((f) => isBarrelFilePath(f));
 
             if (!allBarrel) {
               try {
@@ -577,7 +622,7 @@ export async function reviewAndFixPullRequest(input: {
           const repaired = autoRepairMissingBarrelExports(repoDir, audit.changedPaths);
           if (!repaired) break;
 
-          gitRun(repoDir, ["add", "src/index.js"]);
+          gitRun(repoDir, ["add", "-A"]);
           gitRun(repoDir, ["commit", "-m", "fix: export runtime module from barrel index"], {
             extraEnv: {
               GIT_AUTHOR_NAME: "Feature Racer",
@@ -587,7 +632,7 @@ export async function reviewAndFixPullRequest(input: {
             },
           });
           autoFixed = true;
-          fixActions.push("Repaired missing re-export in src/index.js");
+          fixActions.push("Repaired missing barrel export declaration");
 
           audit = auditPullRequestDiff({ repoDir, baseRefName: baseRefRef, pr, policy });
           if (audit.violations.length > 0) {
@@ -683,9 +728,12 @@ export async function reviewAndFixPullRequest(input: {
             });
           } catch (err) {
             const msg = (err as Error).message ?? "";
+            const isTransientStatusCode =
+              err instanceof GitHubOperationError &&
+              (err.status === 405 || err.status === 409 || err.status === 422);
             const isTransient =
               verifiedSha !== originalSha &&
-              /\((?:405|409|422)\)|not mergeable|modified/i.test(msg);
+              (isTransientStatusCode || /\b(?:405|409|422)\b|not mergeable|modified/i.test(msg));
             if (!isTransient || i === attempts) {
               throw err;
             }

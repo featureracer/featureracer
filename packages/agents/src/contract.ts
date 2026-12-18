@@ -8,12 +8,20 @@ import {
   sha256Hex,
 } from "@featureracer/core";
 
+export type RepairContext = {
+  attempt: number;
+  previousSummary: string;
+  failedChecks: Array<{ command: string[]; exitCode: number; outputSnippet: string }>;
+  violations: string[];
+};
+
 export type AgentExecutionRequest = {
   runId: string;
   handoff: SignedHandoff;
   workspacePath: string;
   policy: FeatureRacerPolicy;
   timeoutMs: number;
+  repairContext?: RepairContext;
 };
 
 export type CodingAgentAdapter = {

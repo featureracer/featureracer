@@ -241,6 +241,22 @@ try {
   });
   assert.equal(reviewDispatch.review_summary, "[]");
 
+  // Exercise phase=issue-intake cleanly
+  const issueIntakeDispatch = runActionPhase(process.cwd(), {
+    ...dispatchEnv,
+    GITHUB_SHA: "a".repeat(64),
+    INPUT_PHASE: "issue-intake",
+    "INPUT_ISSUE-NUMBER": "42",
+    "INPUT_ISSUE-TITLE": "[feature] Add session heartbeat timer",
+    "INPUT_ISSUE-BODY":
+      "### What would success look like?\nEmit periodic session heartbeat events with configurable intervals.",
+    "INPUT_TARGET-REPO": shallowTargetRepo,
+  });
+  assert.equal(issueIntakeDispatch.issue_label, "enhancement");
+  assert.equal(issueIntakeDispatch.issue_clarify, "false");
+  assert.equal(issueIntakeDispatch.has_signal, "true");
+  assert.ok(issueIntakeDispatch.signal_json?.includes("intel-issue-42-"));
+
   // Re-run attempt guard must fail closed
   const rerunRes = spawnSync(process.execPath, [join(process.cwd(), "dist/action/index.js")], {
     encoding: "utf8",

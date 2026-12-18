@@ -1001,6 +1001,106 @@ const SYNTHETIC_TEMPLATES: Record<string, SyntheticTemplate> = {
   },
 };
 
+function toRustModuleIdent(targetRel: string): string {
+  const fileBase = (targetRel.split("/").pop() ?? "capability").replace(/\.rs$/i, "");
+  const cleaned = fileBase
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!cleaned) return "capability_module";
+  return /^[a-z]/.test(cleaned) ? cleaned : `mod_${cleaned}`;
+}
+
+function toPascalIdent(raw: string): string {
+  const words = raw
+    .split(/[^a-zA-Z0-9]+/)
+    .map((w) => w.trim())
+    .filter(Boolean);
+  const combined = words.map((w) => `${w.slice(0, 1).toUpperCase()}${w.slice(1)}`).join("");
+  if (!combined) return "Feature";
+  return /^[A-Z]/.test(combined) ? combined : `Feature${combined}`;
+}
+
+function renderRustModule(spec: {
+  specId: string;
+  title: string;
+  summary: string;
+  behavioralRequirements: string[];
+  targetModule: string;
+}): string {
+  const safeTitle = spec.title.replace(/\s+/g, " ").trim();
+  const modIdent = toRustModuleIdent(spec.targetModule);
+  const structName = `${toPascalIdent(modIdent)}Contract`;
+  const reqLiterals =
+    spec.behavioralRequirements.length > 0 ? spec.behavioralRequirements : [spec.summary];
+
+  return [
+    `//! Clean-room runtime module for ${safeTitle}.`,
+    "",
+    "/// Verified behavioral capability contract derived strictly from specification.",
+    "#[derive(Debug, Clone, PartialEq, Eq)]",
+    `pub struct ${structName} {`,
+    "    spec_id: &'static str,",
+    "    title: &'static str,",
+    "    requirements: &'static [&'static str],",
+    "}",
+    "",
+    `impl Default for ${structName} {`,
+    "    fn default() -> Self {",
+    "        Self::new()",
+    "    }",
+    "}",
+    "",
+    `impl ${structName} {`,
+    "    /// Constructs an immutable capability descriptor.",
+    "    pub const fn new() -> Self {",
+    "        Self {",
+    `            spec_id: ${JSON.stringify(spec.specId)},`,
+    `            title: ${JSON.stringify(spec.title)},`,
+    "            requirements: &[",
+    ...reqLiterals.map((req) => `                ${JSON.stringify(req)},`),
+    "            ],",
+    "        }",
+    "    }",
+    "",
+    "    pub fn spec_id(&self) -> &'static str {",
+    "        self.spec_id",
+    "    }",
+    "",
+    "    pub fn title(&self) -> &'static str {",
+    "        self.title",
+    "    }",
+    "",
+    "    pub fn capabilities(&self) -> &'static [&'static str] {",
+    "        self.requirements",
+    "    }",
+    "",
+    "    pub fn requirement_count(&self) -> usize {",
+    "        self.requirements.len()",
+    "    }",
+    "",
+    "    pub fn capability_summary(&self) -> String {",
+    '        format!("{}: {} ({} requirements)", self.spec_id, self.title, self.requirements.len())',
+    "    }",
+    "}",
+    "",
+    "#[cfg(test)]",
+    "mod tests {",
+    "    use super::*;",
+    "",
+    "    #[test]",
+    `    fn ${modIdent}_contract_exposes_spec_metadata() {`,
+    `        let contract = ${structName}::new();`,
+    `        assert_eq!(contract.spec_id(), ${JSON.stringify(spec.specId)});`,
+    "        assert!(contract.requirement_count() >= 1);",
+    "        assert!(!contract.capabilities().is_empty());",
+    `        assert!(contract.capability_summary().contains(${JSON.stringify(spec.specId)}));`,
+    "    }",
+    "}",
+    "",
+  ].join("\n");
+}
+
 export class SyntheticCodingAgent implements CodingAgentAdapter {
   readonly provider = "synthetic" as const;
   readonly model = "synthetic-clean-room-v1";
@@ -1045,26 +1145,65 @@ export class SyntheticCodingAgent implements CodingAgentAdapter {
       mkdirSync(dirname(testAbs), { recursive: true });
       writeFileSync(testAbs, template.testSource, "utf8");
       changedFiles.push(template.testPath);
+    } else if (spec.targetModule.endsWith(".rs")) {
+      const targetRel = spec.targetModule;
+      const targetAbs = safeWorkspaceTarget(request.workspacePath, targetRel);
+      mkdirSync(dirname(targetAbs), { recursive: true });
+      writeFileSync(targetAbs, renderRustModule(spec), "utf8");
+      changedFiles.push(targetRel);
+
+      const modIdent = toRustModuleIdent(targetRel);
+      const libRel = `${dirname(targetRel).replace(/\\/g, "/")}/lib.rs`.replace(/^\.\//, "");
+      if (libRel !== targetRel) {
+        const libAbs = safeWorkspaceTarget(request.workspacePath, libRel);
+        if (existsSync(libAbs)) {
+          const currentLib = readFileSync(libAbs, "utf8");
+          const modDecl = `pub mod ${modIdent};`;
+          if (!currentLib.includes(modDecl)) {
+            writeFileSync(libAbs, `${currentLib.trimEnd()}\n${modDecl}\n`, "utf8");
+            changedFiles.push(libRel);
+          }
+        }
+      }
     } else {
       const targetRel = spec.targetModule;
       const targetAbs = safeWorkspaceTarget(request.workspacePath, targetRel);
       mkdirSync(dirname(targetAbs), { recursive: true });
+      const fileStem = (targetRel.split("/").pop() ?? "feature").replace(/\.[^.]+$/, "");
+      const fnName = `create${toPascalIdent(fileStem)}`;
       const moduleCode = [
         "/**",
         ` * Clean-room implementation for ${spec.specId}.`,
         " * @returns {{ specId: string; status: string; requirements: number }}",
         " */",
-        "export function describeFeatureContract() {",
-        "  return {",
+        `export function ${fnName}() {`,
+        "  return Object.freeze({",
         `    specId: ${JSON.stringify(spec.specId)},`,
         '    status: "implemented",',
         `    requirements: ${spec.behavioralRequirements.length},`,
-        "  };",
+        "  });",
+        "}",
+        "",
+        "export function describeFeatureContract() {",
+        `  return ${fnName}();`,
         "}",
         "",
       ].join("\n");
       writeFileSync(targetAbs, moduleCode, "utf8");
       changedFiles.push(targetRel);
+
+      let testImportTarget = `../${targetRel}`;
+      const indexRel = "src/index.js";
+      const indexAbs = safeWorkspaceTarget(request.workspacePath, indexRel);
+      if (existsSync(indexAbs) && targetRel.startsWith("src/") && targetRel !== "src/index.js") {
+        const currentIndex = readFileSync(indexAbs, "utf8");
+        const exportLine = `export { ${fnName} } from "./${targetRel.slice("src/".length)}";`;
+        if (!currentIndex.includes(exportLine)) {
+          writeFileSync(indexAbs, `${currentIndex.trimEnd()}\n${exportLine}\n`, "utf8");
+          changedFiles.push(indexRel);
+        }
+        testImportTarget = "../src/index.js";
+      }
 
       const safeBase = spec.specId.replace(/[^a-z0-9-]/gi, "-");
       const testRel = join("test", `${safeBase}.test.js`);
@@ -1073,10 +1212,10 @@ export class SyntheticCodingAgent implements CodingAgentAdapter {
       const testCode = [
         'import assert from "node:assert/strict";',
         'import test from "node:test";',
-        `import { describeFeatureContract } from "../${targetRel}";`,
+        `import { ${fnName} } from ${JSON.stringify(testImportTarget)};`,
         "",
         `test("${spec.specId} contract passes", () => {`,
-        "  const info = describeFeatureContract();",
+        `  const info = ${fnName}();`,
         `  assert.equal(info.specId, ${JSON.stringify(spec.specId)});`,
         '  assert.equal(info.status, "implemented");',
         "});",

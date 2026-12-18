@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,13 +8,16 @@ import {
   AgentRegistry,
   AnthropicAdapter,
   buildCliSanitizedEnv,
+  buildModelProfileCatalog,
   ExternalCliAgentAdapter,
   OpenAICompatibleAdapter,
   SyntheticCodingAgent,
+  selectModelProfile,
 } from "@featureracer/agents";
 import type { FeatureRacerPolicy, IntelligenceSignal } from "@featureracer/core";
 import { draftCleanRoomSpec, generateSigningKeyPair, signHandoff } from "@featureracer/handoff";
 import { DEFAULT_POLICY } from "@featureracer/policy";
+import { FeatureRacerPipeline } from "@featureracer/runner";
 
 const approvedSignal = JSON.parse(
   readFileSync(
@@ -276,6 +279,203 @@ test("SyntheticCodingAgent implements src/tool-approval.js with passing node:tes
   }
 });
 
+test("model profiles, multi-turn LLM self-repair within budget, and Rust module generation work cleanly", async () => {
+  // 1. Model profile catalog validation
+  const catalog = buildModelProfileCatalog({
+    fast: { provider: "openai-compatible", model: "gpt-4.1-mini", secretEnvVar: "OPENAI_API_KEY" },
+    reasoning: {
+      provider: "anthropic",
+      model: "claude-sonnet-4-5",
+      secretEnvVar: "ANTHROPIC_API_KEY",
+    },
+  });
+  assert.equal(selectModelProfile(catalog, "fast").provider, "openai-compatible");
+  assert.equal(selectModelProfile(catalog).provider, "synthetic");
+  assert.throws(
+    () =>
+      buildModelProfileCatalog({
+        BAD_NAME: { provider: "synthetic", model: "x" },
+      }),
+    /Invalid or duplicate model profile/,
+  );
+
+  // 2. Multi-turn LLM test-driven self-repair loop inside FeatureRacerPipeline
+  const repairPolicy = structuredClone(DEFAULT_POLICY);
+  repairPolicy.features.paidModelCalls = true;
+  repairPolicy.agents.allowedProviders = ["synthetic", "openai-compatible"];
+  repairPolicy.agents.maxBudgetUsd = 0.25;
+  repairPolicy.verification.requiredChecks = [["node", "--test"]];
+
+  const keys = generateSigningKeyPair();
+  repairPolicy.approvals.trustedKeyIds = [keys.keyId];
+  const prevOpenAiKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "sk-test-repair-key-123456";
+
+  const repairRepo = mkdtempSync(join(tmpdir(), "featureracer-llm-repair-repo-"));
+  const cargoTargetDir = join(tmpdir(), "featureracer-rust-test-target");
+  try {
+    writeFileSync(join(repairRepo, "package.json"), '{"type":"module"}\n', "utf8");
+    let turnCount = 0;
+    const repairAdapter = new OpenAICompatibleAdapter({
+      estimatedCostUsd: 0.05,
+      fetchImpl: async (_url, init) => {
+        turnCount += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          messages: Array<{ content: string }>;
+        };
+        if (turnCount === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: [
+                      "```json",
+                      JSON.stringify({
+                        summary: "Turn 1 buggy draft",
+                        files: [
+                          {
+                            path: "src/calc.js",
+                            content: "export function add(a, b) { return a - b; }\n",
+                          },
+                          {
+                            path: "test/calc.test.js",
+                            content:
+                              'import assert from "node:assert/strict";\nimport test from "node:test";\nimport { add } from "../src/calc.js";\ntest("add", () => assert.equal(add(2, 3), 5));\n',
+                          },
+                        ],
+                      }),
+                      "```",
+                    ].join("\n"),
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        const userPayload = JSON.parse(body.messages[1]?.content ?? "{}") as {
+          repairContext?: { attempt: number };
+        };
+        assert.equal(userPayload.repairContext?.attempt, 1);
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: "Turn 2 repaired draft",
+                    files: [
+                      {
+                        path: "src/calc.js",
+                        content: "export function add(a, b) { return a + b; }\n",
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const registry = new AgentRegistry();
+    registry.register(repairAdapter);
+    const pipeline = new FeatureRacerPipeline({ policy: repairPolicy });
+    const signal: IntelligenceSignal = {
+      schemaVersion: "1.0.0",
+      intelId: "intel-llm-repair-test",
+      sourceKind: "synthetic_fixture",
+      sourceLabel: "repair-fixture",
+      collectedAt: "2026-12-18T12:00:00.000Z",
+      title: "Add calculator helper",
+      problemStatement: "Provide an addition helper verified by unit tests.",
+      desiredCapabilities: ["Return sum of two numbers"],
+      targetModuleHint: "src/calc.js",
+    };
+    const { spec, handoff, execution } = await pipeline.runAutomated({
+      signals: [signal],
+      targetRepoPath: repairRepo,
+      signingKeys: keys,
+      provider: "openai-compatible",
+      registry,
+    });
+    assert.equal(spec.targetModule, "src/calc.js");
+    assert.equal(turnCount, 2);
+    assert.equal(execution.verificationReceipt.passed, true);
+    assert.equal(execution.agentResult.estimatedCostUsd, 0.1);
+    assert.ok(handoff.handoffId.length > 0);
+
+    // 3. SyntheticCodingAgent Rust module generation + cargo test inside a clean temp Cargo crate
+    const rustDir = mkdtempSync(join(tmpdir(), "featureracer-rust-synth-"));
+    try {
+      mkdirSync(join(rustDir, "src"), { recursive: true });
+      writeFileSync(
+        join(rustDir, "Cargo.toml"),
+        '[package]\nname = "lhb_synth_check"\nversion = "0.1.0"\nedition = "2021"\n',
+        "utf8",
+      );
+      writeFileSync(join(rustDir, "src", "lib.rs"), "pub fn ready() -> bool { true }\n", "utf8");
+
+      const rustSignal: IntelligenceSignal = {
+        schemaVersion: "1.0.0",
+        intelId: "intel-rust-module-test",
+        sourceKind: "public_docs",
+        sourceLabel: "public-release-notes",
+        collectedAt: "2026-12-18T12:00:00.000Z",
+        title: "Add request scoped tool approval",
+        problemStatement: "Provide a clean Rust behavioral contract for tool approval scoping.",
+        desiredCapabilities: ["Scope grants per request", "Expose summary metadata"],
+        targetModuleHint: "src/request_scoped_approval.rs",
+      };
+      const rustSpec = draftCleanRoomSpec(rustSignal, DEFAULT_POLICY);
+      const rustHandoff = signHandoff({
+        spec: rustSpec,
+        approval: {
+          actor: "maintainer",
+          actorType: "User",
+          approvedAt: "2026-12-18T12:00:00.000Z",
+        },
+        policy: DEFAULT_POLICY,
+        privateKeyPem: keys.privateKeyPem,
+      });
+      const rustRes = await new SyntheticCodingAgent().execute({
+        runId: "run-rust-synth",
+        handoff: rustHandoff,
+        workspacePath: rustDir,
+        policy: DEFAULT_POLICY,
+        timeoutMs: 5000,
+      });
+      assert.ok(rustRes.changedFiles.includes("src/request_scoped_approval.rs"));
+      assert.ok(rustRes.changedFiles.includes("src/lib.rs"));
+
+      execFileSync("cargo", ["test"], {
+        cwd: rustDir,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          HOME: process.env.HOME,
+          TMPDIR: process.env.TMPDIR,
+          CARGO_HOME: process.env.CARGO_HOME,
+          RUSTUP_HOME: process.env.RUSTUP_HOME,
+          CARGO_TARGET_DIR: cargoTargetDir,
+        },
+      });
+    } finally {
+      rmSync(rustDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevOpenAiKey === undefined) {
+      delete process.env.OPENAI_API_KEY;
+    } else {
+      process.env.OPENAI_API_KEY = prevOpenAiKey;
+    }
+    rmSync(repairRepo, { recursive: true, force: true });
+  }
+});
+
 test("SyntheticCodingAgent implements runtime templates cleanly", async () => {
   const cases = [
     {
@@ -368,5 +568,202 @@ test("SyntheticCodingAgent implements runtime templates cleanly", async () => {
     });
   } finally {
     rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("model profiles, multi-turn LLM self-repair within budget, and Rust module generation work cleanly", async () => {
+  // 1. Model profile catalog validation
+  const catalog = buildModelProfileCatalog({
+    fast: { provider: "openai-compatible", model: "gpt-4.1-mini", secretEnvVar: "OPENAI_API_KEY" },
+    reasoning: {
+      provider: "anthropic",
+      model: "claude-sonnet-4-5",
+      secretEnvVar: "ANTHROPIC_API_KEY",
+    },
+  });
+  assert.equal(selectModelProfile(catalog, "fast").provider, "openai-compatible");
+  assert.equal(selectModelProfile(catalog).provider, "synthetic");
+  assert.throws(
+    () =>
+      buildModelProfileCatalog({
+        BAD_NAME: { provider: "synthetic", model: "x" },
+      }),
+    /Invalid or duplicate model profile/,
+  );
+
+  // 2. Multi-turn LLM test-driven self-repair loop inside FeatureRacerPipeline
+  const repairPolicy = structuredClone(DEFAULT_POLICY);
+  repairPolicy.features.paidModelCalls = true;
+  repairPolicy.agents.allowedProviders = ["synthetic", "openai-compatible"];
+  repairPolicy.agents.maxBudgetUsd = 0.25;
+  repairPolicy.verification.requiredChecks = [["node", "--test"]];
+
+  const keys = generateSigningKeyPair();
+  repairPolicy.approvals.trustedKeyIds = [keys.keyId];
+  const prevOpenAiKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "sk-test-repair-key-123456";
+
+  const repairRepo = mkdtempSync(join(tmpdir(), "featureracer-llm-repair-repo-"));
+  const cargoTargetDir = join(tmpdir(), "featureracer-rust-test-target");
+  try {
+    writeFileSync(join(repairRepo, "package.json"), '{"type":"module"}\n', "utf8");
+    let turnCount = 0;
+    const repairAdapter = new OpenAICompatibleAdapter({
+      estimatedCostUsd: 0.05,
+      fetchImpl: async (_url, init) => {
+        turnCount += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          messages: Array<{ content: string }>;
+        };
+        if (turnCount === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: [
+                      "```json",
+                      JSON.stringify({
+                        summary: "Turn 1 buggy draft",
+                        files: [
+                          {
+                            path: "src/calc.js",
+                            content: "export function add(a, b) { return a - b; }\n",
+                          },
+                          {
+                            path: "test/calc.test.js",
+                            content:
+                              'import assert from "node:assert/strict";\nimport test from "node:test";\nimport { add } from "../src/calc.js";\ntest("add", () => assert.equal(add(2, 3), 5));\n',
+                          },
+                        ],
+                      }),
+                      "```",
+                    ].join("\n"),
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        const userPayload = JSON.parse(body.messages[1]?.content ?? "{}") as {
+          repairContext?: { attempt: number };
+        };
+        assert.equal(userPayload.repairContext?.attempt, 1);
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: "Turn 2 repaired draft",
+                    files: [
+                      {
+                        path: "src/calc.js",
+                        content: "export function add(a, b) { return a + b; }\n",
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const registry = new AgentRegistry();
+    registry.register(repairAdapter);
+    const pipeline = new FeatureRacerPipeline({ policy: repairPolicy });
+    const signal: IntelligenceSignal = {
+      schemaVersion: "1.0.0",
+      intelId: "intel-llm-repair-test",
+      sourceKind: "synthetic_fixture",
+      sourceLabel: "repair-fixture",
+      collectedAt: "2026-12-18T12:00:00.000Z",
+      title: "Add calculator helper",
+      problemStatement: "Provide an addition helper verified by unit tests.",
+      desiredCapabilities: ["Return sum of two numbers"],
+      targetModuleHint: "src/calc.js",
+    };
+    const { spec, handoff, execution } = await pipeline.runAutomated({
+      signals: [signal],
+      targetRepoPath: repairRepo,
+      signingKeys: keys,
+      provider: "openai-compatible",
+      registry,
+    });
+    assert.equal(spec.targetModule, "src/calc.js");
+    assert.equal(turnCount, 2);
+    assert.equal(execution.verificationReceipt.passed, true);
+    assert.equal(execution.agentResult.estimatedCostUsd, 0.1);
+    assert.ok(handoff.handoffId.length > 0);
+
+    // 3. SyntheticCodingAgent Rust module generation + cargo test inside a clean temp Cargo crate
+    const rustDir = mkdtempSync(join(tmpdir(), "featureracer-rust-synth-"));
+    try {
+      mkdirSync(join(rustDir, "src"), { recursive: true });
+      writeFileSync(
+        join(rustDir, "Cargo.toml"),
+        '[package]\nname = "lhb_synth_check"\nversion = "0.1.0"\nedition = "2021"\n',
+        "utf8",
+      );
+      writeFileSync(join(rustDir, "src", "lib.rs"), "pub fn ready() -> bool { true }\n", "utf8");
+
+      const rustSignal: IntelligenceSignal = {
+        schemaVersion: "1.0.0",
+        intelId: "intel-rust-module-test",
+        sourceKind: "public_docs",
+        sourceLabel: "public-release-notes",
+        collectedAt: "2026-12-18T12:00:00.000Z",
+        title: "Add request scoped tool approval",
+        problemStatement: "Provide a clean Rust behavioral contract for tool approval scoping.",
+        desiredCapabilities: ["Scope grants per request", "Expose summary metadata"],
+        targetModuleHint: "src/request_scoped_approval.rs",
+      };
+      const rustSpec = draftCleanRoomSpec(rustSignal, DEFAULT_POLICY);
+      const rustHandoff = signHandoff({
+        spec: rustSpec,
+        approval: {
+          actor: "maintainer",
+          actorType: "User",
+          approvedAt: "2026-12-18T12:00:00.000Z",
+        },
+        policy: DEFAULT_POLICY,
+        privateKeyPem: keys.privateKeyPem,
+      });
+      const rustRes = await new SyntheticCodingAgent().execute({
+        runId: "run-rust-synth",
+        handoff: rustHandoff,
+        workspacePath: rustDir,
+        policy: DEFAULT_POLICY,
+        timeoutMs: 5000,
+      });
+      assert.ok(rustRes.changedFiles.includes("src/request_scoped_approval.rs"));
+      assert.ok(rustRes.changedFiles.includes("src/lib.rs"));
+
+      execFileSync("cargo", ["test"], {
+        cwd: rustDir,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          HOME: process.env.HOME,
+          TMPDIR: process.env.TMPDIR,
+          CARGO_HOME: process.env.CARGO_HOME,
+          RUSTUP_HOME: process.env.RUSTUP_HOME,
+          CARGO_TARGET_DIR: cargoTargetDir,
+        },
+      });
+    } finally {
+      rmSync(rustDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevOpenAiKey === undefined) {
+      delete process.env.OPENAI_API_KEY;
+    } else {
+      process.env.OPENAI_API_KEY = prevOpenAiKey;
+    }
+    rmSync(repairRepo, { recursive: true, force: true });
   }
 });

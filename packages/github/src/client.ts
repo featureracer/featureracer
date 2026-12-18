@@ -1,5 +1,11 @@
 import { type FeatureRacerPolicy, sanitizeForDisplay } from "@featureracer/core";
 import { evaluatePrAutomation, evaluatePublish } from "@featureracer/policy";
+import {
+  GitHubOperationError,
+  isTransientStatus,
+  TransientRequestError,
+  withTransientRetry,
+} from "./transient.ts";
 
 export type PostCommentRequest = {
   repository: string;
@@ -336,9 +342,28 @@ export class RestGitHubTransport implements GitHubTransport {
       accept: "application/vnd.github+json",
       authorization: `Bearer ${bearerToken}`,
       "content-type": "application/json",
-      "user-agent": "featureracer-bot/0.3",
+      "user-agent": "featureracer-bot/0.4",
       "x-github-api-version": "2022-11-28",
     };
+  }
+
+  private async requestJson<T>(url: string, init: RequestInit, operation: string): Promise<T> {
+    return withTransientRetry(async () => {
+      const response = await this.fetchImpl(url, {
+        ...init,
+        redirect: "error",
+        signal: AbortSignal.timeout(15000),
+      });
+      if (isTransientStatus(response.status)) {
+        await response.body?.cancel();
+        throw new TransientRequestError(operation, response.status);
+      }
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new GitHubOperationError(response.status, operation);
+      }
+      return (await response.json()) as T;
+    });
   }
 
   async postComment(
@@ -346,20 +371,15 @@ export class RestGitHubTransport implements GitHubTransport {
   ): Promise<{ dryRun: boolean; id: number; url: string }> {
     this.assertLiveAuthorized(req.repository, true);
     const body = sanitizeForDisplay(req.body).slice(0, this.policy.github.maxCommentBytes);
-    const response = await this.fetchImpl(
+    const json = await this.requestJson<{ id: number; html_url: string }>(
       `${this.apiBaseUrl}/repos/${req.repository}/issues/${req.issueNumber}/comments`,
       {
         method: "POST",
         headers: this.buildHeaders(),
         body: JSON.stringify({ body }),
-        signal: AbortSignal.timeout(15000),
       },
+      "comment post",
     );
-    if (!response.ok) {
-      const errBody = sanitizeForDisplay(await response.text());
-      throw new Error(`GitHub comment post failed (${response.status}): ${errBody.slice(0, 200)}`);
-    }
-    const json = (await response.json()) as { id: number; html_url: string };
     return { dryRun: false, id: json.id, url: json.html_url };
   }
 
@@ -368,61 +388,48 @@ export class RestGitHubTransport implements GitHubTransport {
   ): Promise<{ dryRun: boolean; number: number; url: string }> {
     this.assertLiveAuthorized(req.repository, req.draft);
     const body = sanitizeForDisplay(req.body).slice(0, this.policy.github.maxCommentBytes);
-    const response = await this.fetchImpl(`${this.apiBaseUrl}/repos/${req.repository}/pulls`, {
-      method: "POST",
-      headers: this.buildHeaders(),
-      body: JSON.stringify({
-        title: sanitizeForDisplay(req.title).slice(0, 240),
-        head: req.head,
-        base: req.base,
-        body,
-        draft: true,
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!response.ok) {
-      const errBody = sanitizeForDisplay(await response.text());
-      throw new Error(`GitHub PR creation failed (${response.status}): ${errBody.slice(0, 200)}`);
-    }
-    const json = (await response.json()) as { number: number; html_url: string };
+    const json = await this.requestJson<{ number: number; html_url: string }>(
+      `${this.apiBaseUrl}/repos/${req.repository}/pulls`,
+      {
+        method: "POST",
+        headers: this.buildHeaders(),
+        body: JSON.stringify({
+          title: sanitizeForDisplay(req.title).slice(0, 240),
+          head: req.head,
+          base: req.base,
+          body,
+          draft: true,
+        }),
+      },
+      "pull request create",
+    );
     return { dryRun: false, number: json.number, url: json.html_url };
   }
 
   async listOpenPullRequests(repository: string): Promise<PullRequestSummary[]> {
     this.assertRepoAllowed(repository);
-    const response = await this.fetchImpl(
+    const list = await this.requestJson<RestPrJson[]>(
       `${this.apiBaseUrl}/repos/${repository}/pulls?state=open&per_page=30&direction=asc`,
       {
         method: "GET",
         headers: this.buildHeaders(),
-        signal: AbortSignal.timeout(15000),
       },
+      "pull request list",
     );
-    if (!response.ok) {
-      const errBody = sanitizeForDisplay(await response.text());
-      throw new Error(`GitHub list PRs failed (${response.status}): ${errBody.slice(0, 200)}`);
-    }
-    const list = (await response.json()) as RestPrJson[];
     return list.map(mapRestPr);
   }
 
   async getPullRequest(repository: string, prNumber: number): Promise<PullRequestSummary> {
     this.assertRepoAllowed(repository);
-    const response = await this.fetchImpl(
+    const raw = await this.requestJson<RestPrJson>(
       `${this.apiBaseUrl}/repos/${repository}/pulls/${prNumber}`,
       {
         method: "GET",
         headers: this.buildHeaders(),
-        signal: AbortSignal.timeout(15000),
       },
+      `pull request #${prNumber} get`,
     );
-    if (!response.ok) {
-      const errBody = sanitizeForDisplay(await response.text());
-      throw new Error(
-        `GitHub get PR #${prNumber} failed (${response.status}): ${errBody.slice(0, 200)}`,
-      );
-    }
-    return mapRestPr((await response.json()) as RestPrJson);
+    return mapRestPr(raw);
   }
 
   async submitPullRequestReview(req: SubmitReviewRequest): Promise<SubmitReviewResult> {
@@ -446,6 +453,7 @@ export class RestGitHubTransport implements GitHubTransport {
           body: reviewBody,
           ...(req.commitId ? { commit_id: req.commitId } : {}),
         }),
+        redirect: "error",
         signal: AbortSignal.timeout(15000),
       });
 
@@ -462,7 +470,7 @@ export class RestGitHubTransport implements GitHubTransport {
       };
     }
 
-    const errText = sanitizeForDisplay(await first.text());
+    const errText = await first.text();
     if (
       first.status === 422 &&
       (req.event === "APPROVE" || req.event === "REQUEST_CHANGES") &&
@@ -475,9 +483,10 @@ export class RestGitHubTransport implements GitHubTransport {
       const fallbackBody = `${body.slice(0, this.policy.github.maxCommentBytes - fallbackNote.length)}${fallbackNote}`;
       const retry = await postReview("COMMENT", fallbackBody);
       if (!retry.ok) {
-        const retryErr = sanitizeForDisplay(await retry.text());
-        throw new Error(
-          `GitHub PR review fallback COMMENT failed (${retry.status}): ${retryErr.slice(0, 200)}`,
+        await retry.body?.cancel();
+        throw new GitHubOperationError(
+          retry.status,
+          `pull request #${req.prNumber} review comment`,
         );
       }
       const json = (await retry.json()) as { id: number; html_url: string };
@@ -491,35 +500,31 @@ export class RestGitHubTransport implements GitHubTransport {
       };
     }
 
-    throw new Error(`GitHub PR review failed (${first.status}): ${errText.slice(0, 200)}`);
+    throw new GitHubOperationError(first.status, `pull request #${req.prNumber} review submit`);
   }
 
   async markPullRequestReady(
     req: MarkReadyRequest,
   ): Promise<{ dryRun: boolean; isDraft: boolean }> {
     this.assertPrAutomationAuthorized(req.repository, "ready", true);
-    const response = await this.fetchImpl(`${this.apiBaseUrl}/graphql`, {
-      method: "POST",
-      headers: this.buildHeaders(),
-      body: JSON.stringify({
-        query:
-          "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { number isDraft } } }",
-        variables: { id: req.nodeId },
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!response.ok) {
-      const errText = sanitizeForDisplay(await response.text());
-      throw new Error(`GitHub mark ready failed (${response.status}): ${errText.slice(0, 200)}`);
-    }
-    const json = (await response.json()) as {
+    const json = await this.requestJson<{
       data?: { markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean } } };
       errors?: Array<{ message?: string }>;
-    };
+    }>(
+      `${this.apiBaseUrl}/graphql`,
+      {
+        method: "POST",
+        headers: this.buildHeaders(),
+        body: JSON.stringify({
+          query:
+            "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { number isDraft } } }",
+          variables: { id: req.nodeId },
+        }),
+      },
+      `pull request #${req.prNumber} mark ready`,
+    );
     if (json.errors && json.errors.length > 0) {
-      throw new Error(
-        `GitHub mark ready GraphQL error: ${json.errors.map((e) => e.message).join("; ")}`,
-      );
+      throw new GitHubOperationError(422, `pull request #${req.prNumber} mark ready GraphQL`);
     }
     return {
       dryRun: false,
@@ -529,7 +534,7 @@ export class RestGitHubTransport implements GitHubTransport {
 
   async mergePullRequest(req: MergePullRequestRequest): Promise<MergePullRequestResult> {
     this.assertPrAutomationAuthorized(req.repository, "merge", true);
-    const response = await this.fetchImpl(
+    const json = await this.requestJson<{ merged?: boolean; sha?: string }>(
       `${this.apiBaseUrl}/repos/${req.repository}/pulls/${req.prNumber}/merge`,
       {
         method: "PUT",
@@ -538,16 +543,9 @@ export class RestGitHubTransport implements GitHubTransport {
           sha: req.sha,
           merge_method: req.mergeMethod,
         }),
-        signal: AbortSignal.timeout(15000),
       },
+      `pull request #${req.prNumber} merge`,
     );
-    if (!response.ok) {
-      const errText = sanitizeForDisplay(await response.text());
-      throw new Error(
-        `GitHub PR #${req.prNumber} merge failed (${response.status}): ${errText.slice(0, 200)}`,
-      );
-    }
-    const json = (await response.json()) as { merged?: boolean; sha?: string };
     const merged = Boolean(json.merged);
 
     let branchDeleted = false;
@@ -558,9 +556,11 @@ export class RestGitHubTransport implements GitHubTransport {
         {
           method: "DELETE",
           headers: this.buildHeaders(),
+          redirect: "error",
           signal: AbortSignal.timeout(15000),
         },
       );
+      await delRes.body?.cancel();
       branchDeleted = delRes.ok || delRes.status === 404 || delRes.status === 422;
     }
 

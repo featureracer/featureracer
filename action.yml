@@ -5,7 +5,7 @@ branding:
   color: green
 inputs:
   phase:
-    description: Exactly one of intake, sign, engineer, publish, or review
+    description: Exactly one of intake, sign, engineer, publish, review, issue-intake, or app-check
     required: true
   policy-path:
     description: Optional path to Feature Racer policy JSON
@@ -70,17 +70,46 @@ inputs:
   branch-prefix:
     description: Only review open PRs whose head branch starts with this prefix
     default: featureracer/
+  upstream-state-json:
+    description: Optional seed JSON map of opaque 16-char source-to-release digests
+    required: false
+  next-upstream-state:
+    description: Updated opaque state JSON passed from intake to publish
+    required: false
+  app-id:
+    description: Optional GitHub App numeric ID for scoped per-repository installation tokens
+    required: false
+  app-private-key:
+    description: Optional GitHub App PEM private key (raw or single-line base64)
+    required: false
+  issue-title:
+    description: Public GitHub issue title (issue-intake phase)
+    required: false
+  issue-body:
+    description: Public GitHub issue body (issue-intake phase)
+    required: false
+  issue-number:
+    description: Public GitHub issue number (issue-intake phase)
+    required: false
 outputs:
   has_signal:
     description: Whether intake produced a specification packet ("true" or "false")
   packet:
     description: Digest-bound base64 packet for the next split-privilege phase
+  next_upstream_state:
+    description: Updated opaque 16-char hex digest ledger emitted by monitor intake
   pr_url:
     description: Draft PR URL emitted by publish
   pr_number:
     description: Pull request number emitted by publish
   review_summary:
     description: JSON summary of automated PR review/fix/merge outcomes (review phase)
+  issue_label:
+    description: Classified issue label ("enhancement", "bug", or "question")
+  issue_clarify:
+    description: Whether the issue requires clarification ("true" or "false")
+  signal_json:
+    description: Clean-room IntelligenceSignal JSON emitted by issue-intake when actionable
 runs:
   using: node24
   main: dist/action/index.js
