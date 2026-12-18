@@ -190,7 +190,9 @@ try {
     GITHUB_REPOSITORY: "featureracer/action-smoke",
     GITHUB_RUN_ID: "run-dist-action-2",
     GITHUB_ACTOR: "human-dispatcher",
-    "INPUT_POLICY-JSON": readFileSync(initJson.configPath, "utf8"),
+    "INPUT_POLICY-JSON": Buffer.from(readFileSync(initJson.configPath, "utf8"), "utf8").toString(
+      "base64",
+    ),
   };
   const intakeDispatch = runActionPhase(process.cwd(), {
     ...dispatchEnv,
@@ -206,7 +208,10 @@ try {
     ...dispatchEnv,
     INPUT_PHASE: "sign",
     INPUT_PACKET: intakeDispatch.packet,
-    "INPUT_SIGNING-KEY": readFileSync(initJson.privateKeyPath, "utf8"),
+    "INPUT_SIGNING-KEY": Buffer.from(
+      readFileSync(initJson.privateKeyPath, "utf8"),
+      "utf8",
+    ).toString("base64"),
   });
   assert.ok(signDispatch.packet && signDispatch.packet.length > 20);
   const engineerDispatch = runActionPhase(process.cwd(), {

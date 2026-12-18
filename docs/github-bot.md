@@ -44,6 +44,6 @@ Each phase job exchanges a digest-bound base64 packet (`<= 196000` bytes) bound 
 
 To keep tracked source lists and legal metadata completely outside target product repositories:
 
-1. Store the full policy JSON in repository secret `FEATURERACER_CONTROL_POLICY_JSON` and pass `policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}` in each phase job.
-2. Store `FEATURERACER_SIGNING_PUBLIC_KEY` as a repository variable and `FEATURERACER_SIGNING_PRIVATE_KEY` in protected environment `featureracer-signer`.
+1. Store the policy JSON as a single-line base64 string (`base64 < featureracer.policy.json | tr -d '\n'`) in repository secret `FEATURERACER_CONTROL_POLICY_JSON` and pass `policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}` in each phase job so GitHub Actions does not tokenize inner JSON fields during secret masking.
+2. Store `FEATURERACER_SIGNING_PUBLIC_KEY` as a repository variable and encode `FEATURERACER_SIGNING_PRIVATE_KEY` as single-line base64 (`base64 < handoff.private.pem | tr -d '\n'`) in protected environment `featureracer-signer`. Both `policy-json` and `signing-key` transparently accept raw or base64-encoded inputs.
 3. Optionally configure `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` (and matching `OPENAI_MODEL`/`OPENAI_BASE_URL` or `ANTHROPIC_MODEL`/`ANTHROPIC_BASE_URL`) when setting `features.paidModelCalls: true` with an explicit `agents.maxBudgetUsd` cap.

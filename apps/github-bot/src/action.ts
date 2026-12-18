@@ -86,6 +86,23 @@ function buildSignalFromDispatch(ctx: ActionContext): IntelligenceSignal {
   };
 }
 
+function decodeJsonOrBase64(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    return JSON.parse(trimmed);
+  }
+  const decoded = Buffer.from(trimmed.replace(/\s+/g, ""), "base64").toString("utf8");
+  return JSON.parse(decoded);
+}
+
+function decodePemOrBase64(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.includes("-----BEGIN ")) {
+    return trimmed;
+  }
+  return Buffer.from(trimmed.replace(/\s+/g, ""), "base64").toString("utf8").trim();
+}
+
 function toSignalArray(raw: unknown): IntelligenceSignal[] {
   if (Array.isArray(raw)) {
     if (raw.length === 0) {
@@ -115,7 +132,7 @@ async function runAction(): Promise<void> {
   const policyJsonInput = optionalInput("policy-json");
   const policyPath = optionalInput("policy-path");
   const policy = policyJsonInput
-    ? parsePolicy(JSON.parse(policyJsonInput)).policy
+    ? parsePolicy(decodeJsonOrBase64(policyJsonInput)).policy
     : policyPath
       ? loadPolicyFromFile(policyPath).policy
       : structuredClone(DEFAULT_POLICY);
@@ -144,7 +161,7 @@ async function runAction(): Promise<void> {
       }
       signals = monitored.signals;
     } else if (signalJson) {
-      signals = toSignalArray(JSON.parse(signalJson));
+      signals = toSignalArray(decodeJsonOrBase64(signalJson));
     } else if (signalPath) {
       signals = toSignalArray(JSON.parse(readFileSync(signalPath, "utf8")));
     } else if (capabilityTitle) {
@@ -168,7 +185,7 @@ async function runAction(): Promise<void> {
       ctx,
       policy,
       intakePacket: requiredInput("packet"),
-      privateKeyPem: requiredInput("signing-key"),
+      privateKeyPem: decodePemOrBase64(requiredInput("signing-key")),
       actorType,
       reason: optionalInput("reason"),
     });
@@ -182,7 +199,7 @@ async function runAction(): Promise<void> {
       ctx,
       policy,
       handoffPacket: requiredInput("packet"),
-      publicKeyPem: requiredInput("public-key"),
+      publicKeyPem: decodePemOrBase64(requiredInput("public-key")),
       targetRepoPath: optionalInput("target-repo") || process.cwd(),
       provider,
     });
@@ -196,12 +213,13 @@ async function runAction(): Promise<void> {
       policy.features.productionRepoWrites && token
         ? new RestGitHubTransport({ policy, token })
         : new DryRunGitHubTransport(policy);
+    const rawPublicKey = optionalInput("public-key");
     const pr = await runPublishPhase({
       ctx,
       policy,
       verificationPacket: requiredInput("packet"),
       transport,
-      publicKeyPem: optionalInput("public-key"),
+      publicKeyPem: rawPublicKey ? decodePemOrBase64(rawPublicKey) : undefined,
       targetRepoPath: optionalInput("target-repo") || process.cwd(),
       githubToken: token,
     });
