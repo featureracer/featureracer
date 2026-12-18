@@ -16,6 +16,7 @@ import {
   computeWebhookSignature,
   DeliveryDeduplicator,
   DryRunGitHubTransport,
+  detectRepoObjectFormat,
   fetchPublicReleaseSignals,
   GitHubOperationError,
   type GitHubTransport,
@@ -981,34 +982,62 @@ test("scoped GitHub App auth, opaque upstream state, Rust barrel conflicts, and 
   assert.match(authEnv.GIT_CONFIG_VALUE_0 ?? "", /^AUTHORIZATION: basic /);
 
   const stateRoot = mkdtempSync(join(tmpdir(), "featureracer-opaque-state-"));
-  const stateRemote = join(stateRoot, "remote.git");
   try {
-    mkdirSync(stateRemote, { recursive: true });
-    execFileSync("git", ["init", "--bare", "-b", "main", stateRemote]);
-    assert.deepEqual(
-      loadOpaqueUpstreamState({
-        repository: "littlehelperbot/littlehelperbot",
-        remoteUrl: stateRemote,
-      }),
-      {},
-    );
     const srcKey = computeOpaqueSourceKey("ref-desktop-agent-hub");
     const relKey = computeOpaqueReleaseKey("ref-desktop-agent-hub", "v0.92.0");
-    saveOpaqueUpstreamState({
-      repository: "littlehelperbot/littlehelperbot",
-      state: { [srcKey]: relKey },
-      remoteUrl: stateRemote,
-    });
-    const loaded = loadOpaqueUpstreamState({
-      repository: "littlehelperbot/littlehelperbot",
-      remoteUrl: stateRemote,
-    });
-    assert.deepEqual(loaded, { [srcKey]: relKey });
-    const rawStateJson = execFileSync("git", ["show", "refs/heads/featureracer-state:state.json"], {
-      cwd: stateRemote,
-      encoding: "utf8",
-    });
-    assert.equal(/openbot|v0\.92|ref-desktop/i.test(rawStateJson), false);
+
+    for (const objectFormat of ["sha1", "sha256"] as const) {
+      const remoteDir = join(stateRoot, `remote-${objectFormat}.git`);
+      const seedDir = join(stateRoot, `seed-${objectFormat}`);
+      mkdirSync(remoteDir, { recursive: true });
+      mkdirSync(seedDir, { recursive: true });
+      execFileSync("git", [
+        "init",
+        "--bare",
+        `--object-format=${objectFormat}`,
+        "-b",
+        "main",
+        remoteDir,
+      ]);
+      execFileSync("git", ["init", `--object-format=${objectFormat}`, "-b", "main", seedDir]);
+      writeFileSync(join(seedDir, "README.md"), "# Seed\n");
+      execFileSync("git", ["add", "README.md"], { cwd: seedDir });
+      execFileSync(
+        "git",
+        ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"],
+        { cwd: seedDir },
+      );
+      execFileSync("git", ["push", remoteDir, "HEAD:refs/heads/main"], { cwd: seedDir });
+
+      assert.equal(detectRepoObjectFormat({ targetRepoPath: seedDir }), objectFormat);
+      assert.equal(detectRepoObjectFormat({ remoteUrl: remoteDir }), objectFormat);
+      assert.deepEqual(
+        loadOpaqueUpstreamState({
+          repository: "littlehelperbot/littlehelperbot",
+          remoteUrl: remoteDir,
+        }),
+        {},
+      );
+      saveOpaqueUpstreamState({
+        repository: "littlehelperbot/littlehelperbot",
+        state: { [srcKey]: relKey },
+        remoteUrl: remoteDir,
+      });
+      const loaded = loadOpaqueUpstreamState({
+        repository: "littlehelperbot/littlehelperbot",
+        remoteUrl: remoteDir,
+      });
+      assert.deepEqual(loaded, { [srcKey]: relKey });
+      const rawStateJson = execFileSync(
+        "git",
+        ["show", "refs/heads/featureracer-state:state.json"],
+        {
+          cwd: remoteDir,
+          encoding: "utf8",
+        },
+      );
+      assert.equal(/openbot|v0\.92|ref-desktop/i.test(rawStateJson), false);
+    }
   } finally {
     rmSync(stateRoot, { recursive: true, force: true });
   }

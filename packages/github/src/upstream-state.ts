@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sanitizeForDisplay, sha256Hex } from "@featureracer/core";
@@ -52,6 +52,57 @@ function buildRemoteUrl(repository: string, remoteUrl?: string): string {
 }
 
 /**
+ * Detects whether the target repository uses `sha1` or `sha256` Git object format
+ * from its local checkout or remote `ls-remote` ref OIDs.
+ */
+export function detectRepoObjectFormat(input: {
+  targetRepoPath?: string;
+  remoteUrl?: string;
+  repository?: string;
+  githubToken?: string;
+}): "sha1" | "sha256" {
+  if (input.targetRepoPath && existsSync(input.targetRepoPath)) {
+    try {
+      const detected = execFileSync(
+        "git",
+        ["-C", input.targetRepoPath, "rev-parse", "--show-object-format"],
+        { env: createSanitizedEnv(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+      ).trim();
+      if (detected === "sha256" || detected === "sha1") {
+        return detected;
+      }
+    } catch {
+      // Fall back to remote ref OID inspection when targetRepoPath has no Git metadata.
+    }
+  }
+
+  if (input.remoteUrl || input.repository) {
+    const remote = buildRemoteUrl(input.repository ?? "", input.remoteUrl);
+    try {
+      const lsOut = execFileSync(
+        "git",
+        ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "ls-remote", remote],
+        {
+          env: createSanitizedEnv(buildGitAuthEnv(remote, input.githubToken)),
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      );
+      for (const line of lsOut.split(/\r?\n/)) {
+        const match = /^([0-9a-f]{40,64})\s/i.exec(line.trim());
+        if (match?.[1]) {
+          return match[1].length === 64 ? "sha256" : "sha1";
+        }
+      }
+    } catch {
+      // Fall back safely when remote probe fails or repository is offline.
+    }
+  }
+
+  return "sha1";
+}
+
+/**
  * Loads the opaque 16-char hash state map from orphan branch `refs/heads/featureracer-state`
  * (merged with optional seed JSON), storing zero product names or release strings.
  */
@@ -59,6 +110,7 @@ export function loadOpaqueUpstreamState(input: {
   repository: string;
   githubToken?: string;
   remoteUrl?: string;
+  targetRepoPath?: string;
   seedStateJson?: string;
 }): Record<string, string> {
   const seedMap =
@@ -72,10 +124,20 @@ export function loadOpaqueUpstreamState(input: {
 
   const tempRoot = mkdtempSync(join(tmpdir(), "featureracer-state-load-"));
   const remote = buildRemoteUrl(input.repository, input.remoteUrl);
+  const objectFormat = detectRepoObjectFormat({
+    targetRepoPath: input.targetRepoPath,
+    remoteUrl: input.remoteUrl,
+    repository: input.repository,
+    githubToken: input.githubToken,
+  });
 
   try {
     const env = createSanitizedEnv(buildGitAuthEnv(remote, input.githubToken));
-    execFileSync("git", ["init"], { cwd: tempRoot, env, stdio: "ignore" });
+    execFileSync("git", ["init", `--object-format=${objectFormat}`], {
+      cwd: tempRoot,
+      env,
+      stdio: "ignore",
+    });
     try {
       execFileSync(
         "git",
@@ -118,6 +180,7 @@ export function saveOpaqueUpstreamState(input: {
   state: Readonly<Record<string, string>>;
   githubToken?: string;
   remoteUrl?: string;
+  targetRepoPath?: string;
 }): { pushed: boolean; state: Record<string, string> } {
   const cleanState = validateOpaqueStateMap(input.state);
   if (Object.keys(cleanState).length === 0) {
@@ -129,6 +192,12 @@ export function saveOpaqueUpstreamState(input: {
 
   const tempRoot = mkdtempSync(join(tmpdir(), "featureracer-state-save-"));
   const remote = buildRemoteUrl(input.repository, input.remoteUrl);
+  const objectFormat = detectRepoObjectFormat({
+    targetRepoPath: input.targetRepoPath,
+    remoteUrl: input.remoteUrl,
+    repository: input.repository,
+    githubToken: input.githubToken,
+  });
 
   try {
     const env = createSanitizedEnv({
@@ -138,7 +207,11 @@ export function saveOpaqueUpstreamState(input: {
       GIT_COMMITTER_NAME: "Feature Racer",
       GIT_COMMITTER_EMAIL: "featureracer@users.noreply.github.com",
     });
-    execFileSync("git", ["init", "-b", "state"], { cwd: tempRoot, env, stdio: "ignore" });
+    execFileSync("git", ["init", `--object-format=${objectFormat}`, "-b", "state"], {
+      cwd: tempRoot,
+      env,
+      stdio: "ignore",
+    });
     writeFileSync(join(tempRoot, "state.json"), `${JSON.stringify(cleanState, null, 2)}\n`, "utf8");
     execFileSync("git", ["add", "state.json"], { cwd: tempRoot, env, stdio: "ignore" });
     execFileSync("git", ["commit", "-m", "chore: update opaque upstream state ledger"], {

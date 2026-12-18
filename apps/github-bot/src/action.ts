@@ -157,16 +157,18 @@ async function runAction(): Promise<void> {
         ? (JSON.parse(seenTagsRaw) as Record<string, string>)
         : undefined;
       const token = optionalInput("github-token");
+      const targetRepoPath = optionalInput("target-repo") || process.cwd();
       const opaqueSeenState = loadOpaqueUpstreamState({
         repository: ctx.repository,
         githubToken: token,
+        targetRepoPath,
         seedStateJson: optionalInput("upstream-state-json"),
       });
       const monitored = await fetchPublicReleaseSignals({
         policy,
         seenTags,
         opaqueSeenState,
-        targetRepoPath: optionalInput("target-repo") || process.cwd(),
+        targetRepoPath,
         maxReleasesPerRun: 1,
         githubToken: token,
       });
@@ -253,6 +255,7 @@ async function runAction(): Promise<void> {
           repository: ctx.repository,
           state: JSON.parse(nextStateRaw) as Record<string, string>,
           githubToken: gitToken,
+          targetRepoPath,
         });
       }
       appendFileSync(outputPath, `pr_url=${pr.url}\npr_number=${pr.number}\n`);
