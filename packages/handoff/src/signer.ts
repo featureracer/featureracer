@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   type ApprovalRecord,
   assertValidSchema,
+  type CleanRoomProvenanceRef,
   type CleanRoomSpec,
   canonicalJson,
   digestValue,
@@ -47,50 +48,107 @@ function normalizeSpecId(intelId: string): string {
     .slice(0, 64);
 }
 
-export function draftCleanRoomSpec(
-  signal: IntelligenceSignal,
+function dedupeStrings(items: readonly string[], limit: number): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+export function draftCleanRoomSpecFromSignals(
+  signals: readonly IntelligenceSignal[],
   policy: FeatureRacerPolicy,
   options?: {
     specId?: string;
+    title?: string;
+    summary?: string;
     targetModule?: string;
     nonGoals?: string[];
     synthesizedAt?: string;
   },
 ): CleanRoomSpec {
-  const intakeDecision = evaluateIntelligenceIntake(policy, signal);
-  if (!intakeDecision.allowed) {
-    throw new Error(
-      `Intelligence signal denied (${intakeDecision.code}): ${intakeDecision.reasons.join("; ")}`,
-    );
+  if (signals.length === 0) {
+    throw new Error("At least one intelligence signal is required to draft a clean-room spec.");
+  }
+
+  for (const signal of signals) {
+    const intakeDecision = evaluateIntelligenceIntake(policy, signal);
+    if (!intakeDecision.allowed) {
+      throw new Error(
+        `Intelligence signal "${signal.intelId}" denied (${intakeDecision.code}): ${intakeDecision.reasons.join("; ")}`,
+      );
+    }
+  }
+
+  const primary = signals[0];
+  if (!primary) {
+    throw new Error("Missing primary intelligence signal.");
   }
 
   const promptText = loadPromptText("spec-synthesizer.md");
+  const promptDigest = sha256Hex(promptText);
+  const synthesizedAt = options?.synthesizedAt ?? new Date().toISOString();
+
+  const provenanceRefs: CleanRoomProvenanceRef[] = signals.map((signal) => ({
+    intelId: signal.intelId,
+    intelDigest: digestValue(signal),
+    sourceKind: signal.sourceKind,
+    synthesizedAt,
+    promptDigest,
+  }));
+
+  const behavioralRequirements = dedupeStrings(
+    signals.flatMap((s) => s.desiredCapabilities),
+    30,
+  );
+  const constraints = dedupeStrings(
+    signals.flatMap((s) => s.constraints ?? []),
+    15,
+  );
+  const acceptanceCriteria = dedupeStrings(
+    [
+      ...behavioralRequirements.map((cap) => `Verified behavior: ${cap}`),
+      ...constraints.map((c) => `Constraint honored: ${c}`),
+    ],
+    30,
+  );
+
+  const summary = options?.summary ?? primary.problemStatement;
+
+  const targetModule =
+    options?.targetModule ??
+    signals.find((s) => s.targetModuleHint)?.targetModuleHint ??
+    "src/feature.js";
+
+  const primaryRef = provenanceRefs[0];
+  if (!primaryRef) {
+    throw new Error("Missing primary provenance reference.");
+  }
+
   const spec: CleanRoomSpec = {
     schemaVersion: "1.0.0",
-    specId: options?.specId ?? normalizeSpecId(signal.intelId),
-    title: signal.title,
-    summary: signal.problemStatement,
-    behavioralRequirements: [...signal.desiredCapabilities],
-    acceptanceCriteria: [
-      ...signal.desiredCapabilities.map((cap) => `Verified behavior: ${cap}`),
-      ...(signal.constraints ?? []).map((c) => `Constraint honored: ${c}`),
-    ],
+    specId: options?.specId ?? normalizeSpecId(primary.intelId),
+    title: options?.title ?? primary.title,
+    summary,
+    behavioralRequirements,
+    acceptanceCriteria,
     nonGoals: options?.nonGoals ?? [
       "Do not modify unrelated existing exports or break backwards compatibility",
       "Do not introduce third-party runtime dependencies",
     ],
-    targetModule: options?.targetModule ?? signal.targetModuleHint ?? "src/feature.js",
+    targetModule,
     testContract: [
       "Deterministic unit tests covering nominal behavior, boundary inputs, and invalid arguments",
       "All existing repository tests remain passing without relaxation",
     ],
-    provenanceRef: {
-      intelId: signal.intelId,
-      intelDigest: digestValue(signal),
-      sourceKind: signal.sourceKind,
-      synthesizedAt: options?.synthesizedAt ?? new Date().toISOString(),
-      promptDigest: sha256Hex(promptText),
-    },
+    provenanceRef: primaryRef,
+    ...(provenanceRefs.length > 1 ? { provenanceRefs } : {}),
   };
 
   assertValidSchema("clean-room-spec", spec);
@@ -101,6 +159,19 @@ export function draftCleanRoomSpec(
     );
   }
   return spec;
+}
+
+export function draftCleanRoomSpec(
+  signal: IntelligenceSignal,
+  policy: FeatureRacerPolicy,
+  options?: {
+    specId?: string;
+    targetModule?: string;
+    nonGoals?: string[];
+    synthesizedAt?: string;
+  },
+): CleanRoomSpec {
+  return draftCleanRoomSpecFromSignals([signal], policy, options);
 }
 
 export function buildUnsignedHandoffEnvelope(

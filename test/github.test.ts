@@ -10,6 +10,7 @@ import {
   type IssueCommentEvent,
   parseBotCommand,
   RestGitHubTransport,
+  renderDraftPrBody,
   runEngineerAndVerifyPhase,
   runIntakePhase,
   runPublishPhase,
@@ -217,19 +218,124 @@ test("split-phase GitHub Action runner enforces cross-job digest bindings", asyn
   assert.match(transport.pullRequests[0]?.body ?? "", /Provenance & Clean-Room Attestation/);
 });
 
-test("HTTP bot server handles signed webhooks end-to-end in dry-run mode", async () => {
+test("HTTP bot server supports automated mode by default and optional approval/rejection mode", async () => {
   const keys = generateSigningKeyPair();
-  const policy = structuredClone(DEFAULT_POLICY);
-  policy.approvals.trustedKeyIds = [keys.keyId];
-
   const signals = loadSignalsFromDirectory(
     new URL("../fixtures/intelligence", import.meta.url).pathname,
   );
+  const targetRepoPath = new URL("../fixtures/target-repo", import.meta.url).pathname;
+
+  // 1. Automated mode (DEFAULT_POLICY): propose/race executes immediately without manual approve step
+  const autoPolicy = structuredClone(DEFAULT_POLICY);
+  autoPolicy.approvals.trustedKeyIds = [keys.keyId];
+  const autoTransport = new DryRunGitHubTransport(autoPolicy);
+  const autoHandler = new GitHubBotHandler({
+    policy: autoPolicy,
+    signals,
+    targetRepoPath,
+    signingKeys: keys,
+    transport: autoTransport,
+  });
+
+  const autoRes = await autoHandler.handleIssueComment(proposeFixture);
+  assert.equal(autoRes.status, "approved_and_drafted");
+  assert.equal(autoTransport.pullRequests.length, 1);
+  const autoPrBody = autoTransport.pullRequests[0]?.body ?? "";
+  assert.equal(autoPrBody.includes("Reference API Gateway Alpha"), false);
+  assert.equal(autoPrBody.includes("ref-gateway-alpha"), false);
+  assert.equal(/competitor|copied from/i.test(autoPrBody), false);
+
+  // Downstream leak guard throws if competitor name is injected into rendered PR body
+  assert.throws(
+    () =>
+      renderDraftPrBody({
+        handoff: {
+          schemaVersion: "1.0.0",
+          handoffId: "handoff-leak-test",
+          issuedAt: "2026-12-18T10:00:00.000Z",
+          expiresAt: "2026-12-18T11:00:00.000Z",
+          policyDigest: "a".repeat(64),
+          specDigest: "b".repeat(64),
+          payloadDigest: "c".repeat(64),
+          keyId: keys.keyId,
+          algorithm: "ed25519",
+          signature: "A".repeat(86),
+          approval: {
+            actor: "maintainer",
+            actorType: "User",
+            approvedAt: "2026-12-18T10:00:00.000Z",
+          },
+          spec: {
+            schemaVersion: "1.0.0",
+            specId: "spec-leak-test",
+            title: "Copied from Reference API Gateway Alpha",
+            summary: "Leaked summary",
+            behavioralRequirements: ["req"],
+            acceptanceCriteria: ["ac"],
+            nonGoals: [],
+            targetModule: "src/rate-limit.js",
+            testContract: ["test"],
+            provenanceRef: {
+              intelId: "intel-leak-test",
+              intelDigest: "d".repeat(64),
+              sourceKind: "synthetic_fixture",
+              synthesizedAt: "2026-12-18T10:00:00.000Z",
+              promptDigest: "e".repeat(64),
+            },
+          },
+        },
+        agentResult: {
+          schemaVersion: "1.0.0",
+          runId: "run-leak-test",
+          handoffId: "handoff-leak-test",
+          specDigest: "b".repeat(64),
+          provider: "synthetic",
+          model: "synthetic-clean-room-v1",
+          promptDigest: "e".repeat(64),
+          summary: "summary",
+          changedFiles: ["src/rate-limit.js"],
+          estimatedCostUsd: 0,
+          durationMs: 1,
+          completedAt: "2026-12-18T10:00:00.000Z",
+        },
+        receipt: {
+          schemaVersion: "1.0.0",
+          runId: "run-leak-test",
+          handoffId: "handoff-leak-test",
+          policyDigest: "a".repeat(64),
+          specDigest: "b".repeat(64),
+          patchDigest: "f".repeat(64),
+          passed: true,
+          changedFiles: [{ path: "src/rate-limit.js", status: "added", bytes: 10 }],
+          diffBytes: 10,
+          checks: [],
+          violations: [],
+          verifiedAt: "2026-12-18T10:00:00.000Z",
+        },
+        manifest: {
+          runId: "run-leak-test",
+          entryCount: 0,
+          headHash: "0".repeat(64),
+          policyDigest: "a".repeat(64),
+          stages: [],
+          markdown: "### Receipt",
+        },
+        trackedSources: autoPolicy.intake.trackedSources,
+      }),
+    /disallowed competitor\/copy mention/,
+  );
+
+  // 2. Optional approval-required mode over HTTP webhooks
+  const policy = structuredClone(DEFAULT_POLICY);
+  policy.approvals.mode = "approval_required";
+  policy.approvals.requireHumanApproval = true;
+  policy.approvals.trustedKeyIds = [keys.keyId];
+
   const transport = new DryRunGitHubTransport(policy);
   const handler = new GitHubBotHandler({
     policy,
     signals,
-    targetRepoPath: new URL("../fixtures/target-repo", import.meta.url).pathname,
+    targetRepoPath,
     signingKeys: keys,
     transport,
   });
@@ -255,7 +361,7 @@ test("HTTP bot server handles signed webhooks end-to-end in dry-run mode", async
     });
     assert.equal(unsigned.status, 401);
 
-    // Valid propose
+    // Valid propose pauses for human approval
     const proposeBody = JSON.stringify(proposeFixture);
     const proposeRes = await fetch(`${baseUrl}/webhooks/github`, {
       method: "POST",
@@ -317,6 +423,27 @@ test("HTTP bot server handles signed webhooks end-to-end in dry-run mode", async
     assert.equal(approveJson.status, "approved_and_drafted");
     assert.ok(approveJson.prUrl);
     assert.equal(transport.pullRequests.length, 1);
+
+    // Maintainer reject records rejection decision cleanly
+    const rejectEvent = structuredClone(approveFixture);
+    if (rejectEvent.comment) {
+      rejectEvent.comment.body = "@featureracer reject intel-retry-jitter-guidance Out of scope";
+    }
+    const rejectBody = JSON.stringify(rejectEvent);
+    const rejectRes = await fetch(`${baseUrl}/webhooks/github`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "issue_comment",
+        "x-github-delivery": "d-4",
+        "x-hub-signature-256": computeWebhookSignature(rejectBody, webhookSecret),
+      },
+      body: rejectBody,
+    });
+    assert.equal(rejectRes.status, 200);
+    const rejectJson = (await rejectRes.json()) as { status: string };
+    assert.equal(rejectJson.status, "rejected");
+
     assert.equal(handler.pipeline.ledger.verify().valid, true);
   } finally {
     await new Promise<void>((resolve, reject) =>

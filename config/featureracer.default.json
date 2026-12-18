@@ -9,10 +9,32 @@
   },
   "intake": {
     "allowedSourceKinds": ["synthetic_fixture", "internal_prd", "customer_feedback", "public_docs"],
-    "maxSignalBytes": 32768
+    "maxSignalBytes": 32768,
+    "trackedSources": [
+      {
+        "sourceId": "ref-gateway-alpha",
+        "label": "Reference API Gateway Alpha",
+        "repoOrProductUrl": "https://docs.example.com/gateway-alpha",
+        "licenseClass": "proprietary_or_other",
+        "ingestionMode": "public_behavioral_only",
+        "enabled": true,
+        "publicDocsUrls": ["https://docs.example.com/gateway-alpha/rate-limits"]
+      },
+      {
+        "sourceId": "ref-gateway-beta",
+        "label": "Reference Edge Proxy Beta",
+        "repoOrProductUrl": "https://docs.example.com/edge-beta",
+        "licenseClass": "proprietary_or_other",
+        "ingestionMode": "public_behavioral_only",
+        "enabled": true,
+        "publicDocsUrls": ["https://docs.example.com/edge-beta/retry-headers"]
+      }
+    ]
   },
   "approvals": {
-    "requireHumanApproval": true,
+    "mode": "automated",
+    "requireHumanApproval": false,
+    "automationPrincipal": "featureracer-automation",
     "allowedApprovers": ["maintainer", "lead-engineer"],
     "handoffTtlSeconds": 3600,
     "trustedKeyIds": []

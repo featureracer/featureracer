@@ -8,6 +8,7 @@ import {
   isProtectedPath,
   sanitizeForDisplay,
   scanCleanRoomTaint,
+  scanDownstreamMentions,
   scanSecrets,
   validateAgainstSchema,
 } from "@featureracer/core";
@@ -82,4 +83,27 @@ test("validateAgainstSchema validates fixtures cleanly", () => {
   const result = validateAgainstSchema("intelligence-signal", badSignal);
   assert.equal(result.valid, false);
   assert.ok(result.errors.length >= 2);
+});
+
+test("scanDownstreamMentions catches tracked source labels, IDs, and copy phrases", () => {
+  const sources = [
+    {
+      sourceId: "ref-gateway-alpha",
+      label: "Reference API Gateway Alpha",
+      repoOrProductUrl: "https://docs.example.com/gateway-alpha",
+      licenseClass: "proprietary_or_other" as const,
+      ingestionMode: "public_behavioral_only" as const,
+      enabled: true,
+    },
+  ];
+
+  assert.equal(
+    scanDownstreamMentions("Standardized RateLimit response header utility.", sources).length,
+    0,
+  );
+  assert.ok(
+    scanDownstreamMentions("Feature mirrored from Reference API Gateway Alpha.", sources).length >=
+      2,
+  );
+  assert.ok(scanDownstreamMentions("Note referencing ref-gateway-alpha.", sources).length >= 1);
 });

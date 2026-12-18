@@ -16,6 +16,13 @@ const approvedSignal = JSON.parse(
   ),
 ) as IntelligenceSignal;
 
+const retryGuidanceSignal = JSON.parse(
+  readFileSync(
+    new URL("../fixtures/intelligence/approved-retry-jitter-guidance.json", import.meta.url),
+    "utf8",
+  ),
+) as IntelligenceSignal;
+
 const taintedSignal = JSON.parse(
   readFileSync(
     new URL("../fixtures/intelligence/tainted-source-code-leak.json", import.meta.url),
@@ -128,4 +135,34 @@ test("pipeline blocks tainted intelligence and tampered handoffs before sandbox 
   );
 
   assert.deepEqual(ledger.verify(), { valid: true, errors: [] });
+});
+
+test("runAutomated processes multi-source signals end-to-end with private release provenance", async () => {
+  const keys = generateSigningKeyPair();
+  const policy = structuredClone(DEFAULT_POLICY);
+  policy.approvals.trustedKeyIds = [keys.keyId];
+
+  const ledger = new ProvenanceLedger();
+  const pipeline = new FeatureRacerPipeline({ policy, ledger });
+  const result = await pipeline.runAutomated({
+    signals: [approvedSignal, retryGuidanceSignal],
+    targetRepoPath: fixtureTargetRepo,
+    signingKeys: keys,
+    provider: "synthetic",
+  });
+
+  assert.equal(result.handoff.approval.actorType, "Automation");
+  assert.equal(result.spec.provenanceRefs?.length, 2);
+  assert.equal(result.execution.verificationReceipt.passed, true);
+
+  const ingested = ledger.queryByRunId(result.runId).filter((e) => e.stage === "intel_ingested");
+  assert.equal(ingested.length, 2);
+  assert.equal(ingested[0]?.metadata?.trackedSourceId, "ref-gateway-alpha");
+  assert.equal(ingested[0]?.metadata?.releaseTag, "v2.4.0");
+  assert.equal(ingested[1]?.metadata?.trackedSourceId, "ref-gateway-beta");
+  assert.equal(ingested[1]?.metadata?.releaseTag, "v1.9.2");
+  assert.deepEqual(ledger.verify(new Map([[keys.keyId, keys.publicKeyPem]])), {
+    valid: true,
+    errors: [],
+  });
 });

@@ -3,6 +3,8 @@
   "intelId": "intel-rate-limit-headers",
   "sourceKind": "synthetic_fixture",
   "sourceLabel": "internal-api-gateway-feedback",
+  "trackedSourceId": "ref-gateway-alpha",
+  "releaseTag": "v2.4.0",
   "collectedAt": "2026-12-18T10:00:00.000Z",
   "title": "Standardized HTTP RateLimit and Retry-After header builder",
   "problemStatement": "API callers need consistent, RFC-aligned RateLimit and Retry-After response headers so client SDKs can back off predictably before hitting quota limits.",

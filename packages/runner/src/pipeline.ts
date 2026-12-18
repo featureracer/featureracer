@@ -11,7 +11,12 @@ import {
   type SignedHandoff,
   type VerificationReceipt,
 } from "@featureracer/core";
-import { draftCleanRoomSpec, signHandoff, verifyHandoff } from "@featureracer/handoff";
+import {
+  draftCleanRoomSpecFromSignals,
+  type SigningKeyPair,
+  signHandoff,
+  verifyHandoff,
+} from "@featureracer/handoff";
 import {
   computePolicyDigest,
   evaluateApproval,
@@ -63,41 +68,73 @@ export class FeatureRacerPipeline {
     signal: IntelligenceSignal,
     options?: { runId?: string; actor?: string; targetModule?: string; signingKeyPem?: string },
   ): { runId: string; spec: CleanRoomSpec } {
+    return this.intakeBatchAndDraft([signal], options);
+  }
+
+  intakeBatchAndDraft(
+    signals: readonly IntelligenceSignal[],
+    options?: {
+      runId?: string;
+      actor?: string;
+      specId?: string;
+      title?: string;
+      targetModule?: string;
+      signingKeyPem?: string;
+    },
+  ): { runId: string; spec: CleanRoomSpec } {
+    if (signals.length === 0) {
+      throw new Error("At least one intelligence signal is required.");
+    }
     const runId = options?.runId ?? createRunId("race");
     const actor = options?.actor ?? "zone-a-intake";
-    const intelDigest = digestValue(signal);
+    const intelDigests: string[] = [];
 
-    const intakeDecision = evaluateIntelligenceIntake(this.policy, signal);
-    if (!intakeDecision.allowed) {
+    for (const signal of signals) {
+      const intelDigest = digestValue(signal);
+      const intakeDecision = evaluateIntelligenceIntake(this.policy, signal);
+      if (!intakeDecision.allowed) {
+        this.ledger.append({
+          runId,
+          stage: "intel_ingested",
+          outcome: "denied",
+          actor,
+          policyDigest: this.policyDigest,
+          inputDigests: [intelDigest],
+          outputDigest: intelDigest,
+          signingKeyPem: options?.signingKeyPem,
+          metadata: {
+            intelId: signal.intelId,
+            code: intakeDecision.code,
+            reasons: intakeDecision.reasons,
+          },
+        });
+        throw new Error(
+          `Intelligence intake denied (${intakeDecision.code}): ${intakeDecision.reasons.join("; ")}`,
+        );
+      }
+
       this.ledger.append({
         runId,
         stage: "intel_ingested",
-        outcome: "denied",
+        outcome: "allowed",
         actor,
         policyDigest: this.policyDigest,
         inputDigests: [intelDigest],
         outputDigest: intelDigest,
         signingKeyPem: options?.signingKeyPem,
-        metadata: { code: intakeDecision.code, reasons: intakeDecision.reasons },
+        metadata: {
+          intelId: signal.intelId,
+          sourceKind: signal.sourceKind,
+          ...(signal.trackedSourceId ? { trackedSourceId: signal.trackedSourceId } : {}),
+          ...(signal.releaseTag ? { releaseTag: signal.releaseTag } : {}),
+        },
       });
-      throw new Error(
-        `Intelligence intake denied (${intakeDecision.code}): ${intakeDecision.reasons.join("; ")}`,
-      );
+      intelDigests.push(intelDigest);
     }
 
-    this.ledger.append({
-      runId,
-      stage: "intel_ingested",
-      outcome: "allowed",
-      actor,
-      policyDigest: this.policyDigest,
-      inputDigests: [intelDigest],
-      outputDigest: intelDigest,
-      signingKeyPem: options?.signingKeyPem,
-      metadata: { intelId: signal.intelId, sourceKind: signal.sourceKind },
-    });
-
-    const spec = draftCleanRoomSpec(signal, this.policy, {
+    const spec = draftCleanRoomSpecFromSignals(signals, this.policy, {
+      specId: options?.specId,
+      title: options?.title,
       targetModule: options?.targetModule,
     });
     const specDigest = digestValue(spec);
@@ -108,13 +145,64 @@ export class FeatureRacerPipeline {
       outcome: "passed",
       actor: "zone-a-synthesizer",
       policyDigest: this.policyDigest,
-      inputDigests: [intelDigest],
+      inputDigests: intelDigests,
       outputDigest: specDigest,
       signingKeyPem: options?.signingKeyPem,
-      metadata: { specId: spec.specId, targetModule: spec.targetModule },
+      metadata: {
+        specId: spec.specId,
+        targetModule: spec.targetModule,
+        sourceCount: signals.length,
+      },
     });
 
     return { runId, spec };
+  }
+
+  async runAutomated(input: {
+    signals: readonly IntelligenceSignal[];
+    targetRepoPath: string;
+    signingKeys: SigningKeyPair;
+    provider?: ProviderName;
+    registry?: AgentRegistry;
+    runId?: string;
+    targetModule?: string;
+  }): Promise<{
+    runId: string;
+    spec: CleanRoomSpec;
+    handoff: SignedHandoff;
+    execution: EngineerAndVerifyOutput;
+  }> {
+    if (this.policy.approvals.mode !== "automated" || this.policy.approvals.requireHumanApproval) {
+      throw new Error(
+        'Automated execution denied: approvals.mode must be "automated" with requireHumanApproval=false.',
+      );
+    }
+    const { runId, spec } = this.intakeBatchAndDraft(input.signals, {
+      runId: input.runId,
+      actor: this.policy.approvals.automationPrincipal,
+      targetModule: input.targetModule,
+      signingKeyPem: input.signingKeys.privateKeyPem,
+    });
+    const handoff = this.approveAndSign({
+      runId,
+      spec,
+      approval: {
+        actor: this.policy.approvals.automationPrincipal,
+        actorType: "Automation",
+        approvedAt: new Date().toISOString(),
+        reason: "Automated standing policy approval",
+      },
+      privateKeyPem: input.signingKeys.privateKeyPem,
+    });
+    const execution = await this.engineerAndVerify({
+      runId,
+      handoff,
+      publicKeyPem: input.signingKeys.publicKeyPem,
+      targetRepoPath: input.targetRepoPath,
+      provider: input.provider,
+      registry: input.registry,
+    });
+    return { runId, spec, handoff, execution };
   }
 
   approveAndSign(input: {
@@ -195,6 +283,7 @@ export class FeatureRacerPipeline {
       publicKeyPem: input.publicKeyPem,
       expectedPolicyDigest: this.policyDigest,
       trustedKeyIds: this.policy.approvals.trustedKeyIds,
+      trackedSources: this.policy.intake.trackedSources,
       now: input.now,
     });
 

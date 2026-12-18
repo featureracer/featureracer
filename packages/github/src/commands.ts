@@ -1,6 +1,6 @@
 import { containsUnsafeChars } from "@featureracer/core";
 
-export type BotCommandAction = "propose" | "approve" | "reject" | "status" | "verify";
+export type BotCommandAction = "propose" | "race" | "approve" | "reject" | "status" | "verify";
 
 export type ParsedBotCommand = {
   action: BotCommandAction;
@@ -108,6 +108,7 @@ export function parseBotCommand(
 
     if (
       verb !== "propose" &&
+      verb !== "race" &&
       verb !== "approve" &&
       verb !== "reject" &&
       verb !== "status" &&

@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "1.0.0",
+  "intelId": "intel-retry-jitter-guidance",
+  "sourceKind": "synthetic_fixture",
+  "sourceLabel": "reference-edge-proxy-changelog",
+  "trackedSourceId": "ref-gateway-beta",
+  "releaseTag": "v1.9.2",
+  "collectedAt": "2026-12-18T10:15:00.000Z",
+  "title": "Deterministic Retry-After and immutable quota header behavior",
+  "problemStatement": "Edge proxy clients report inconsistent Retry-After formatting and accidental header mutation across middleware pipelines.",
+  "desiredCapabilities": [
+    "Emit Retry-After header in whole seconds when remaining quota reaches zero",
+    "Return a fresh immutable plain header object with lowercase or standard HTTP header names",
+    "Reject negative or fractional resetSeconds values before emitting response headers"
+  ],
+  "targetModuleHint": "src/rate-limit.js",
+  "constraints": [
+    "Zero external runtime dependencies",
+    "Preserve existing src/headers.js exports unchanged"
+  ]
+}

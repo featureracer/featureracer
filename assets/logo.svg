@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Feature Racer logo">
+  <defs>
+    <linearGradient id="frGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#10b981" />
+      <stop offset="100%" stop-color="#06b6d4" />
+    </linearGradient>
+    <linearGradient id="frBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#020617" />
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#frBg)" stroke="#1e293b" stroke-width="4" />
+  <path d="M128 40 L198 68 V124 C198 168 167 202 128 218 C89 202 58 168 58 124 V68 Z" fill="none" stroke="url(#frGrad)" stroke-width="10" stroke-linejoin="round" />
+  <path d="M84 110 H164 L148 128 H94 Z" fill="url(#frGrad)" opacity="0.92" />
+  <path d="M92 138 H172 L156 156 H102 Z" fill="#38bdf8" opacity="0.88" />
+  <circle cx="128" cy="86" r="10" fill="#10b981" />
+  <path d="M114 176 L124 186 L146 164" fill="none" stroke="#a7f3d0" stroke-width="9" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

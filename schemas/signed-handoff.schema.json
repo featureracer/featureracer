@@ -44,7 +44,7 @@
       "required": ["actor", "actorType", "approvedAt"],
       "properties": {
         "actor": { "type": "string", "minLength": 1, "maxLength": 100 },
-        "actorType": { "const": "User" },
+        "actorType": { "type": "string", "enum": ["User", "Automation"] },
         "approvedAt": { "type": "string", "format": "date-time" },
         "reason": { "type": "string", "maxLength": 500 }
       }

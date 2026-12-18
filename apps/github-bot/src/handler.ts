@@ -1,4 +1,5 @@
 import {
+  type ApprovalRecord,
   type CleanRoomSpec,
   type FeatureRacerPolicy,
   type IntelligenceSignal,
@@ -72,6 +73,103 @@ export class GitHubBotHandler {
     });
   }
 
+  private async executeAndPublishDraft(input: {
+    action: string;
+    targetId: string;
+    draft: DraftRecord;
+    approval: ApprovalRecord;
+    repository: string;
+    defaultBranch: string;
+    issueNumber: number;
+  }): Promise<BotHandleResult> {
+    const approvalDecision = evaluateApproval(
+      this.policy,
+      input.approval.actor,
+      input.approval.actorType,
+      input.draft.spec,
+    );
+    if (!approvalDecision.allowed) {
+      return {
+        handled: true,
+        action: input.action,
+        status: "denied",
+        runId: input.draft.runId,
+        reasons: approvalDecision.reasons,
+      };
+    }
+
+    const handoff = this.pipeline.approveAndSign({
+      runId: input.draft.runId,
+      spec: input.draft.spec,
+      approval: input.approval,
+      privateKeyPem: this.signingKeys.privateKeyPem,
+    });
+
+    const execution = await this.pipeline.engineerAndVerify({
+      runId: input.draft.runId,
+      handoff,
+      publicKeyPem: this.signingKeys.publicKeyPem,
+      targetRepoPath: this.targetRepoPath,
+      provider: this.provider,
+    });
+
+    if (!execution.verificationReceipt.passed) {
+      return {
+        handled: true,
+        action: input.action,
+        status: "error",
+        runId: input.draft.runId,
+        reasons: execution.verificationReceipt.violations,
+      };
+    }
+
+    const manifest = buildProvenanceManifest(this.pipeline.ledger.all(), input.draft.runId);
+    const prBody = renderDraftPrBody({
+      handoff,
+      agentResult: execution.agentResult,
+      receipt: execution.verificationReceipt,
+      manifest,
+      maxBytes: this.policy.github.maxCommentBytes,
+      trackedSources: this.policy.intake.trackedSources,
+    });
+
+    const pr = await this.transport.createDraftPullRequest({
+      repository: input.repository,
+      title: `feat: ${input.draft.spec.title}`,
+      head: `featureracer/${input.draft.runId}`,
+      base: input.defaultBranch,
+      body: prBody,
+      draft: true,
+    });
+
+    const comment = await this.transport.postComment({
+      repository: input.repository,
+      issueNumber: input.issueNumber,
+      body: `Verified implementation for \`${input.targetId}\` (run \`${input.draft.runId}\`, mode \`${this.policy.approvals.mode}\`). Draft PR: ${pr.url}`,
+    });
+
+    this.pipeline.ledger.append({
+      runId: input.draft.runId,
+      stage: "publish_completed",
+      outcome: "passed",
+      actor: input.approval.actor,
+      policyDigest: this.pipeline.policyDigest,
+      inputDigests: [execution.verificationReceipt.patchDigest],
+      outputDigest: execution.verificationReceipt.patchDigest,
+      signingKeyPem: this.signingKeys.privateKeyPem,
+      metadata: { prUrl: pr.url, dryRun: pr.dryRun },
+    });
+
+    return {
+      handled: true,
+      action: input.action,
+      status: "approved_and_drafted",
+      runId: input.draft.runId,
+      prUrl: pr.url,
+      commentUrl: comment.url,
+    };
+  }
+
   async handleIssueComment(event: IssueCommentEvent): Promise<BotHandleResult> {
     const command = parseBotCommand(event, this.policy.github.botMention);
     if (!command) {
@@ -87,12 +185,14 @@ export class GitHubBotHandler {
       };
     }
 
-    if (command.action === "propose") {
+    const defaultBranch = event.repository?.default_branch ?? "main";
+
+    if (command.action === "propose" || command.action === "race") {
       const signal = this.signals.get(command.targetId);
       if (!signal) {
         return {
           handled: true,
-          action: "propose",
+          action: command.action,
           status: "error",
           reasons: [`Unknown intelligence ID "${command.targetId}".`],
         };
@@ -104,11 +204,33 @@ export class GitHubBotHandler {
           signingKeyPem: this.signingKeys.privateKeyPem,
         });
         this.drafts.set(command.targetId, drafted);
+
+        if (
+          this.policy.approvals.mode === "automated" &&
+          !this.policy.approvals.requireHumanApproval
+        ) {
+          return this.executeAndPublishDraft({
+            action: command.action,
+            targetId: command.targetId,
+            draft: drafted,
+            approval: {
+              actor: this.policy.approvals.automationPrincipal,
+              actorType: "Automation",
+              approvedAt: new Date().toISOString(),
+              reason: `Automated workflow triggered by ${command.actor} (${command.action})`,
+            },
+            repository: command.repository,
+            defaultBranch,
+            issueNumber: command.issueNumber,
+          });
+        }
+
         const body = renderProposalComment({
           spec: drafted.spec,
           policyDigest: this.pipeline.policyDigest,
           botMention: this.policy.github.botMention,
           maxBytes: this.policy.github.maxCommentBytes,
+          trackedSources: this.policy.intake.trackedSources,
         });
         const posted = await this.transport.postComment({
           repository: command.repository,
@@ -117,7 +239,7 @@ export class GitHubBotHandler {
         });
         return {
           handled: true,
-          action: "propose",
+          action: command.action,
           status: "proposed",
           runId: drafted.runId,
           commentUrl: posted.url,
@@ -125,7 +247,7 @@ export class GitHubBotHandler {
       } catch (err) {
         return {
           handled: true,
-          action: "propose",
+          action: command.action,
           status: "denied",
           reasons: [sanitizeForDisplay((err as Error).message)],
         };
@@ -203,96 +325,20 @@ export class GitHubBotHandler {
         }
       }
 
-      const approvalDecision = evaluateApproval(
-        this.policy,
-        command.actor,
-        command.actorType,
-        draft.spec,
-      );
-      if (!approvalDecision.allowed) {
-        return {
-          handled: true,
-          action: "approve",
-          status: "denied",
-          runId: draft.runId,
-          reasons: approvalDecision.reasons,
-        };
-      }
-
-      const handoff = this.pipeline.approveAndSign({
-        runId: draft.runId,
-        spec: draft.spec,
+      return this.executeAndPublishDraft({
+        action: "approve",
+        targetId: command.targetId,
+        draft,
         approval: {
           actor: command.actor,
           actorType: "User",
           approvedAt: new Date().toISOString(),
           ...(command.reason ? { reason: command.reason } : {}),
         },
-        privateKeyPem: this.signingKeys.privateKeyPem,
-      });
-
-      const execution = await this.pipeline.engineerAndVerify({
-        runId: draft.runId,
-        handoff,
-        publicKeyPem: this.signingKeys.publicKeyPem,
-        targetRepoPath: this.targetRepoPath,
-        provider: this.provider,
-      });
-
-      if (!execution.verificationReceipt.passed) {
-        return {
-          handled: true,
-          action: "approve",
-          status: "error",
-          runId: draft.runId,
-          reasons: execution.verificationReceipt.violations,
-        };
-      }
-
-      const manifest = buildProvenanceManifest(this.pipeline.ledger.all(), draft.runId);
-      const prBody = renderDraftPrBody({
-        handoff,
-        agentResult: execution.agentResult,
-        receipt: execution.verificationReceipt,
-        manifest,
-        maxBytes: this.policy.github.maxCommentBytes,
-      });
-
-      const pr = await this.transport.createDraftPullRequest({
         repository: command.repository,
-        title: `feat: ${draft.spec.title}`,
-        head: `featureracer/${draft.runId}`,
-        base: event.repository?.default_branch ?? "main",
-        body: prBody,
-        draft: true,
-      });
-
-      const comment = await this.transport.postComment({
-        repository: command.repository,
+        defaultBranch,
         issueNumber: command.issueNumber,
-        body: `Verified clean-room implementation for \`${command.targetId}\` (run \`${draft.runId}\`). Draft PR: ${pr.url}`,
       });
-
-      this.pipeline.ledger.append({
-        runId: draft.runId,
-        stage: "publish_completed",
-        outcome: "passed",
-        actor: command.actor,
-        policyDigest: this.pipeline.policyDigest,
-        inputDigests: [execution.verificationReceipt.patchDigest],
-        outputDigest: execution.verificationReceipt.patchDigest,
-        signingKeyPem: this.signingKeys.privateKeyPem,
-        metadata: { prUrl: pr.url, dryRun: pr.dryRun },
-      });
-
-      return {
-        handled: true,
-        action: "approve",
-        status: "approved_and_drafted",
-        runId: draft.runId,
-        prUrl: pr.url,
-        commentUrl: comment.url,
-      };
     }
 
     const existing = this.drafts.get(command.targetId);

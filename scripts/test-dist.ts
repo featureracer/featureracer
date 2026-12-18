@@ -25,10 +25,14 @@ try {
   });
   const demoJson = JSON.parse(demoOut) as {
     demo: string;
+    approvalMode: string;
+    sourceCount: number;
     checksPassed: boolean;
     provenanceChainValid: boolean;
   };
   assert.equal(demoJson.demo, "passed");
+  assert.equal(demoJson.approvalMode, "automated");
+  assert.equal(demoJson.sourceCount, 2);
   assert.equal(demoJson.checksPassed, true);
   assert.equal(demoJson.provenanceChainValid, true);
 

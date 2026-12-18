@@ -6,6 +6,7 @@ import test from "node:test";
 import type { IntelligenceSignal, SignedHandoff } from "@featureracer/core";
 import {
   draftCleanRoomSpec,
+  draftCleanRoomSpecFromSignals,
   generateSigningKeyPair,
   signHandoff,
   verifyHandoff,
@@ -19,6 +20,38 @@ const approvedSignal = JSON.parse(
     "utf8",
   ),
 ) as IntelligenceSignal;
+
+const retryGuidanceSignal = JSON.parse(
+  readFileSync(
+    new URL("../fixtures/intelligence/approved-retry-jitter-guidance.json", import.meta.url),
+    "utf8",
+  ),
+) as IntelligenceSignal;
+
+const taintedSignal = JSON.parse(
+  readFileSync(
+    new URL("../fixtures/intelligence/tainted-source-code-leak.json", import.meta.url),
+    "utf8",
+  ),
+) as IntelligenceSignal;
+
+test("draftCleanRoomSpecFromSignals merges multi-source signals without leaking tracked source labels", () => {
+  const merged = draftCleanRoomSpecFromSignals(
+    [approvedSignal, retryGuidanceSignal],
+    DEFAULT_POLICY,
+    { synthesizedAt: "2026-12-18T10:15:00.000Z" },
+  );
+  assert.equal(merged.provenanceRefs?.length, 2);
+  assert.ok(merged.behavioralRequirements.length >= 4);
+  const serialized = JSON.stringify(merged);
+  assert.equal(serialized.includes("ref-gateway-alpha"), false);
+  assert.equal(serialized.includes("ref-gateway-beta"), false);
+
+  assert.throws(
+    () => draftCleanRoomSpecFromSignals([approvedSignal, taintedSignal], DEFAULT_POLICY),
+    /CLEAN_ROOM_TAINT/,
+  );
+});
 
 test("draftCleanRoomSpec strips raw text to behavioral spec and opaque digest", () => {
   const spec = draftCleanRoomSpec(approvedSignal, DEFAULT_POLICY, {

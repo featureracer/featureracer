@@ -68,11 +68,15 @@ async function runAction(): Promise<void> {
   }
 
   if (phase === "sign") {
+    const actorTypeInput = optionalInput("actor-type");
+    const actorType =
+      actorTypeInput === "Automation" || actorTypeInput === "User" ? actorTypeInput : undefined;
     const packet = runSignPhase({
       ctx,
       policy,
       intakePacket: requiredInput("packet"),
       privateKeyPem: requiredInput("signing-key"),
+      actorType,
       reason: optionalInput("reason"),
     });
     appendFileSync(outputPath, `packet=${packet}\n`);

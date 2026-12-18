@@ -8,11 +8,23 @@
     "externalCliAgents": false
   },
   "intake": {
-    "allowedSourceKinds": ["synthetic_fixture", "internal_prd", "customer_feedback"],
-    "maxSignalBytes": 65536
+    "allowedSourceKinds": ["synthetic_fixture", "internal_prd", "customer_feedback", "public_docs"],
+    "maxSignalBytes": 65536,
+    "trackedSources": [
+      {
+        "sourceId": "ref-gateway-alpha",
+        "label": "Reference API Gateway Alpha",
+        "repoOrProductUrl": "https://docs.example.com/gateway-alpha",
+        "licenseClass": "proprietary_or_other",
+        "ingestionMode": "public_behavioral_only",
+        "enabled": true
+      }
+    ]
   },
   "approvals": {
+    "mode": "approval_required",
     "requireHumanApproval": true,
+    "automationPrincipal": "featureracer-automation",
     "allowedApprovers": ["hongkongkiwi", "release-maintainer"],
     "handoffTtlSeconds": 7200,
     "trustedKeyIds": []

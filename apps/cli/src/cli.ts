@@ -61,7 +61,7 @@ function loadPolicy(configPath?: string) {
 
 function parseOptionArgs(
   args: string[],
-  options: Record<string, { type: "string" | "boolean"; short?: string }>,
+  options: Record<string, { type: "string" | "boolean"; short?: string; multiple?: boolean }>,
 ) {
   try {
     return parseArgs({ args, options, strict: true, allowPositionals: false });
@@ -136,6 +136,8 @@ async function main(): Promise<number> {
         {
           valid: true,
           policyDigest,
+          approvalMode: policy.approvals.mode,
+          trackedSources: policy.intake.trackedSources?.length ?? 0,
           features: policy.features,
           allowedProviders: policy.agents.allowedProviders,
           draftPrOnly: policy.github.draftPrOnly,
@@ -149,27 +151,31 @@ async function main(): Promise<number> {
 
   if (cmd === "intake") {
     const { values } = parseOptionArgs(argv.slice(1), {
-      intel: { type: "string" },
+      intel: { type: "string", multiple: true },
       config: { type: "string" },
       out: { type: "string" },
       ledger: { type: "string" },
     });
-    if (typeof values.intel !== "string" || typeof values.out !== "string") {
-      throw new CliUsageError("intake requires --intel <path> and --out <path>.");
+    const intelPaths = Array.isArray(values.intel) ? values.intel : [];
+    if (intelPaths.length === 0 || typeof values.out !== "string") {
+      throw new CliUsageError("intake requires at least one --intel <path> and --out <path>.");
     }
     const { policy } = loadPolicy(typeof values.config === "string" ? values.config : undefined);
     const ledger = new ProvenanceLedger(
       typeof values.ledger === "string" ? { filePath: resolve(values.ledger) } : undefined,
     );
-    const signal = JSON.parse(readFileSync(resolve(values.intel), "utf8")) as IntelligenceSignal;
+    const signals = intelPaths.map(
+      (p) => JSON.parse(readFileSync(resolve(String(p)), "utf8")) as IntelligenceSignal,
+    );
     const pipeline = new FeatureRacerPipeline({ policy, ledger });
-    const result = pipeline.intakeAndDraft(signal);
+    const result = pipeline.intakeBatchAndDraft(signals);
     writeFileSync(resolve(values.out), `${JSON.stringify(result.spec, null, 2)}\n`, "utf8");
     console.log(
       JSON.stringify(
         {
           runId: result.runId,
           specId: result.spec.specId,
+          sourceCount: signals.length,
           intelDigest: result.spec.provenanceRef.intelDigest,
           outPath: resolve(values.out),
         },
@@ -364,36 +370,27 @@ async function main(): Promise<number> {
       const policy = structuredClone(DEFAULT_POLICY);
       policy.approvals.trustedKeyIds = [keys.keyId];
 
-      const signalPath = resolveAssetPath("fixtures/intelligence/approved-rate-limit-header.json");
+      const primarySignalPath = resolveAssetPath(
+        "fixtures/intelligence/approved-rate-limit-header.json",
+      );
+      const secondarySignalPath = resolveAssetPath(
+        "fixtures/intelligence/approved-retry-jitter-guidance.json",
+      );
       const targetFixtureDir = resolveAssetPath("fixtures/target-repo");
       const demoRepo = join(outDir, "demo-target-repo");
       cpSync(targetFixtureDir, demoRepo, { recursive: true });
 
-      const signal = JSON.parse(readFileSync(signalPath, "utf8")) as IntelligenceSignal;
+      const signals = [primarySignalPath, secondarySignalPath].map(
+        (p) => JSON.parse(readFileSync(p, "utf8")) as IntelligenceSignal,
+      );
       const ledgerPath = join(outDir, "provenance.jsonl");
       const ledger = new ProvenanceLedger({ filePath: ledgerPath });
       const pipeline = new FeatureRacerPipeline({ policy, ledger });
 
-      const { runId, spec } = pipeline.intakeAndDraft(signal, {
-        actor: "maintainer",
-        signingKeyPem: keys.privateKeyPem,
-      });
-      const handoff = pipeline.approveAndSign({
-        runId,
-        spec,
-        approval: {
-          actor: "maintainer",
-          actorType: "User",
-          approvedAt: new Date().toISOString(),
-          reason: "Offline synthetic Feature Racer demo",
-        },
-        privateKeyPem: keys.privateKeyPem,
-      });
-      const execution = await pipeline.engineerAndVerify({
-        runId,
-        handoff,
-        publicKeyPem: keys.publicKeyPem,
+      const { runId, spec, handoff, execution } = await pipeline.runAutomated({
+        signals,
         targetRepoPath: demoRepo,
+        signingKeys: keys,
         provider: "synthetic",
       });
 
@@ -417,7 +414,7 @@ async function main(): Promise<number> {
         runId,
         stage: "publish_completed",
         outcome: "passed",
-        actor: "maintainer",
+        actor: policy.approvals.automationPrincipal,
         policyDigest: pipeline.policyDigest,
         inputDigests: [execution.verificationReceipt.patchDigest],
         outputDigest: execution.verificationReceipt.patchDigest,
@@ -435,6 +432,8 @@ async function main(): Promise<number> {
         JSON.stringify(
           {
             demo: "passed",
+            approvalMode: policy.approvals.mode,
+            sourceCount: signals.length,
             runId,
             policyDigest: pipeline.policyDigest,
             keyId: keys.keyId,

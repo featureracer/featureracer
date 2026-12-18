@@ -90,6 +90,7 @@ export function runSignPhase(input: {
   policy: FeatureRacerPolicy;
   intakePacket: string;
   privateKeyPem: string;
+  actorType?: "User" | "Automation";
   reason?: string;
 }): string {
   const parsed = decodeActionPacket<IntakePacket>(input.intakePacket);
@@ -100,13 +101,19 @@ export function runSignPhase(input: {
   if (digestValue(parsed.spec) !== parsed.specDigest) {
     throw new Error("Intake packet specDigest mismatch.");
   }
+  const actorType =
+    input.actorType ??
+    (input.policy.approvals.mode === "automated" &&
+    input.ctx.actor === input.policy.approvals.automationPrincipal
+      ? "Automation"
+      : "User");
   const pipeline = new FeatureRacerPipeline({ policy: input.policy });
   const handoff = pipeline.approveAndSign({
     runId: parsed.pipelineRunId,
     spec: parsed.spec,
     approval: {
       actor: input.ctx.actor,
-      actorType: "User",
+      actorType,
       approvedAt: new Date().toISOString(),
       ...(input.reason ? { reason: input.reason } : {}),
     },
@@ -177,6 +184,7 @@ export async function runPublishPhase(input: {
       publicKeyPem: input.publicKeyPem,
       expectedPolicyDigest: computePolicyDigest(input.policy),
       trustedKeyIds: input.policy.approvals.trustedKeyIds,
+      trackedSources: input.policy.intake.trackedSources,
     });
     if (!handoffCheck.ok) {
       throw new Error(`Publish handoff re-verification failed: ${handoffCheck.errors.join("; ")}`);
@@ -201,6 +209,7 @@ export async function runPublishPhase(input: {
     receipt: parsed.receipt,
     manifest,
     maxBytes: input.policy.github.maxCommentBytes,
+    trackedSources: input.policy.intake.trackedSources,
   });
 
   return input.transport.createDraftPullRequest({

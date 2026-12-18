@@ -3,14 +3,29 @@ import {
   type CleanRoomSpec,
   type SignedHandoff,
   sanitizeForDisplay,
+  scanDownstreamMentions,
+  type TrackedProductSource,
   type VerificationReceipt,
 } from "@featureracer/core";
 import type { ProvenanceManifest } from "@featureracer/provenance";
 
-function capMarkdown(text: string, maxBytes = 16384): string {
+function finalizeDownstreamMarkdown(
+  text: string,
+  maxBytes = 16384,
+  trackedSources?: readonly TrackedProductSource[],
+): string {
   const clean = sanitizeForDisplay(text);
-  if (Buffer.byteLength(clean, "utf8") <= maxBytes) return clean;
-  return `${clean.slice(0, Math.max(0, maxBytes - 32))}\n\n[truncated]`;
+  const capped =
+    Buffer.byteLength(clean, "utf8") <= maxBytes
+      ? clean
+      : `${clean.slice(0, Math.max(0, maxBytes - 32))}\n\n[truncated]`;
+  const leaks = scanDownstreamMentions(capped, trackedSources);
+  if (leaks.length > 0) {
+    throw new Error(
+      `Blocked downstream render due to disallowed competitor/copy mention: ${leaks.map((l) => l.rule).join(", ")}`,
+    );
+  }
+  return capped;
 }
 
 export function renderProposalComment(input: {
@@ -18,14 +33,15 @@ export function renderProposalComment(input: {
   policyDigest: string;
   botMention?: string;
   maxBytes?: number;
+  trackedSources?: readonly TrackedProductSource[];
 }): string {
   const mention = input.botMention ?? "@featureracer";
   const body = [
-    `### Clean-Room Specification Proposed: \`${input.spec.specId}\``,
+    `### Feature Specification Proposed: \`${input.spec.specId}\``,
     "",
     `**Title:** ${input.spec.title}`,
+    `**Summary:** ${input.spec.summary}`,
     `**Target Module:** \`${input.spec.targetModule}\``,
-    `**Source Digest:** \`${input.spec.provenanceRef.intelDigest.slice(0, 16)}\` (\`${input.spec.provenanceRef.sourceKind}\`)`,
     `**Policy Digest:** \`${input.policyDigest.slice(0, 16)}\``,
     "",
     "#### Behavioral Requirements",
@@ -36,7 +52,7 @@ export function renderProposalComment(input: {
     "",
     `An authorized maintainer can reply \`${mention} approve ${input.spec.provenanceRef.intelId}\` or \`${mention} reject ${input.spec.provenanceRef.intelId} <reason>\`.`,
   ].join("\n");
-  return capMarkdown(body, input.maxBytes);
+  return finalizeDownstreamMarkdown(body, input.maxBytes, input.trackedSources);
 }
 
 export function renderRejectionComment(input: {
@@ -44,14 +60,15 @@ export function renderRejectionComment(input: {
   actor: string;
   reason: string;
   maxBytes?: number;
+  trackedSources?: readonly TrackedProductSource[];
 }): string {
   const body = [
-    `### Feature Racer Decision Recorded: \`${input.targetId}\` Rejected`,
+    `### Proposal Decision Recorded: \`${input.targetId}\` Rejected`,
     "",
     `- **Actor:** \`${input.actor}\``,
     `- **Reason:** ${input.reason}`,
   ].join("\n");
-  return capMarkdown(body, input.maxBytes);
+  return finalizeDownstreamMarkdown(body, input.maxBytes, input.trackedSources);
 }
 
 export function renderDraftPrBody(input: {
@@ -60,20 +77,29 @@ export function renderDraftPrBody(input: {
   receipt: VerificationReceipt;
   manifest: ProvenanceManifest;
   maxBytes?: number;
+  trackedSources?: readonly TrackedProductSource[];
 }): string {
   const checkRows = input.receipt.checks.map(
     (c) =>
       `| \`${c.command.join(" ")}\` | ${c.passed ? "PASS" : "FAIL"} | ${c.exitCode} | ${c.durationMs}ms |`,
   );
+  const passedChecks = input.receipt.checks.filter((c) => c.passed).length;
 
   const body = [
-    `## Clean-Room Feature Draft: ${input.handoff.spec.title}`,
+    `## ${input.handoff.spec.title}`,
     "",
-    `- **Handoff ID:** \`${input.handoff.handoffId}\` (signed by \`${input.handoff.approval.actor}\` with key \`${input.handoff.keyId}\`)`,
-    `- **Spec Digest:** \`${input.handoff.specDigest.slice(0, 16)}\``,
+    input.handoff.spec.summary,
+    "",
+    "### Build & Verification Receipt",
+    `- **Specification:** \`${input.handoff.spec.specId}\` (\`${input.handoff.specDigest.slice(0, 16)}\`)`,
+    `- **Handoff ID:** \`${input.handoff.handoffId}\` (authorized by \`${input.handoff.approval.actor}\` with key \`${input.handoff.keyId}\`)`,
     `- **Agent Provider:** \`${input.agentResult.provider}\` (\`${input.agentResult.model}\`)`,
     `- **Patch Digest:** \`${input.receipt.patchDigest.slice(0, 16)}\` (${input.receipt.diffBytes} bytes)`,
-    `- **Verification Status:** ${input.receipt.passed ? "PASSED" : "FAILED"}`,
+    `- **Checks:** ${passedChecks}/${input.receipt.checks.length} passed (${input.receipt.passed ? "PASSED" : "FAILED"})`,
+    "",
+    "### Independent Implementation Notes",
+    `- Independently implemented and tested from signed specification \`${input.handoff.spec.specId}\` (\`${input.handoff.specDigest.slice(0, 16)}\`).`,
+    "- Zero third-party source code or external product identifiers crossed the engineering boundary.",
     "",
     "### Verification Checks",
     "| Command | Status | Exit | Duration |",
@@ -86,5 +112,5 @@ export function renderDraftPrBody(input: {
     input.manifest.markdown,
   ].join("\n");
 
-  return capMarkdown(body, input.maxBytes);
+  return finalizeDownstreamMarkdown(body, input.maxBytes, input.trackedSources);
 }

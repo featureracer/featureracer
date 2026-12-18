@@ -4,7 +4,9 @@ import {
   digestValue,
   type SignedHandoff,
   scanCleanRoomTaint,
+  scanDownstreamMentions,
   scanSecrets,
+  type TrackedProductSource,
   validateAgainstSchema,
 } from "@featureracer/core";
 import { deriveKeyId } from "./keys.ts";
@@ -28,6 +30,7 @@ export function verifyHandoff(input: {
   publicKeyPem: string;
   expectedPolicyDigest?: string;
   trustedKeyIds?: string[];
+  trackedSources?: readonly TrackedProductSource[];
   now?: string | number;
 }): HandoffVerificationResult {
   const schema = validateAgainstSchema("signed-handoff", input.handoff);
@@ -110,6 +113,9 @@ export function verifyHandoff(input: {
   }
   for (const taint of scanCleanRoomTaint(handoff.spec)) {
     errors.push(`Clean-room taint (${taint.rule}) found in spec at ${taint.path}`);
+  }
+  for (const mention of scanDownstreamMentions(handoff.spec, input.trackedSources)) {
+    errors.push(`Downstream competitor mention (${mention.rule}) found in spec at ${mention.path}`);
   }
 
   if (errors.length > 0) {

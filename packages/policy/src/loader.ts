@@ -3,6 +3,7 @@ import {
   canonicalJson,
   digestValue,
   type FeatureRacerPolicy,
+  scanCleanRoomTaint,
   scanSecrets,
   validateAgainstSchema,
 } from "@featureracer/core";
@@ -23,8 +24,13 @@ export function parsePolicy(raw: unknown): {
   const policy = raw as FeatureRacerPolicy;
   const invariantErrors: string[] = [];
 
-  if (!policy.approvals.requireHumanApproval) {
-    invariantErrors.push("approvals.requireHumanApproval must remain true");
+  if (policy.approvals.mode === "approval_required" && !policy.approvals.requireHumanApproval) {
+    invariantErrors.push(
+      'approvals.requireHumanApproval must be true when approvals.mode is "approval_required"',
+    );
+  }
+  if (policy.approvals.automationPrincipal.includes("*")) {
+    invariantErrors.push("approvals.automationPrincipal cannot contain wildcards");
   }
   if (!policy.features.paidModelCalls && policy.agents.maxBudgetUsd > 0) {
     invariantErrors.push("agents.maxBudgetUsd must be 0 while features.paidModelCalls is false");
@@ -40,6 +46,33 @@ export function parsePolicy(raw: unknown): {
   }
   if (scanSecrets(policy).length > 0) {
     invariantErrors.push("policy configuration must not contain secret literals");
+  }
+
+  const seenSourceIds = new Set<string>();
+  for (const source of policy.intake.trackedSources ?? []) {
+    if (seenSourceIds.has(source.sourceId)) {
+      invariantErrors.push(`Duplicate trackedSource sourceId "${source.sourceId}"`);
+    }
+    seenSourceIds.add(source.sourceId);
+
+    const urlTaint = [
+      ...scanCleanRoomTaint(source.repoOrProductUrl),
+      ...scanCleanRoomTaint(source.publicDocsUrls ?? []),
+    ];
+    if (urlTaint.length > 0) {
+      invariantErrors.push(
+        `Tracked source "${source.sourceId}" contains disallowed source URL or taint`,
+      );
+    }
+
+    if (
+      source.ingestionMode === "licensed_oss_reference" &&
+      (source.licenseClass !== "permissive_oss" || !policy.features.sourceCodeResearch)
+    ) {
+      invariantErrors.push(
+        `Tracked source "${source.sourceId}" cannot use licensed_oss_reference unless licenseClass is permissive_oss and features.sourceCodeResearch is true`,
+      );
+    }
   }
 
   if (invariantErrors.length > 0) {

@@ -8,6 +8,22 @@ export type SourceKind =
 
 export type ProviderName = "synthetic" | "openai-compatible" | "anthropic" | "external-cli";
 
+export type LicenseClass = "permissive_oss" | "copyleft_oss" | "proprietary_or_other" | "unknown";
+
+export type IngestionMode = "public_behavioral_only" | "licensed_oss_reference";
+
+export type TrackedProductSource = {
+  sourceId: string;
+  label: string;
+  repoOrProductUrl: string;
+  licenseClass: LicenseClass;
+  ingestionMode: IngestionMode;
+  enabled: boolean;
+  publicDocsUrls?: string[];
+};
+
+export type ApprovalMode = "automated" | "approval_required";
+
 export type FeatureFlags = {
   liveCompetitorMonitoring: boolean;
   sourceCodeResearch: boolean;
@@ -22,9 +38,12 @@ export type FeatureRacerPolicy = {
   intake: {
     allowedSourceKinds: SourceKind[];
     maxSignalBytes: number;
+    trackedSources?: TrackedProductSource[];
   };
   approvals: {
+    mode: ApprovalMode;
     requireHumanApproval: boolean;
+    automationPrincipal: string;
     allowedApprovers: string[];
     handoffTtlSeconds: number;
     trustedKeyIds: string[];
@@ -55,6 +74,8 @@ export type IntelligenceSignal = {
   intelId: string;
   sourceKind: SourceKind;
   sourceLabel: string;
+  trackedSourceId?: string;
+  releaseTag?: string;
   collectedAt: string;
   title: string;
   problemStatement: string;
@@ -82,11 +103,12 @@ export type CleanRoomSpec = {
   targetModule: string;
   testContract: string[];
   provenanceRef: CleanRoomProvenanceRef;
+  provenanceRefs?: CleanRoomProvenanceRef[];
 };
 
 export type ApprovalRecord = {
   actor: string;
-  actorType: "User";
+  actorType: "User" | "Automation";
   approvedAt: string;
   reason?: string;
 };

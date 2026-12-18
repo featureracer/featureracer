@@ -1,4 +1,4 @@
-import type { TaintFinding } from "./types.ts";
+import type { TaintFinding, TrackedProductSource } from "./types.ts";
 
 const UNSAFE_SINGLE_LINE_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\uFFFD]/u;
 const UNSAFE_MULTILINE_RE = /(?!\n|\t)\p{Cc}|[\p{Cf}\p{Zl}\p{Zp}\uFFFD]/u;
@@ -149,4 +149,75 @@ export function sanitizeForDisplay(text: string): string {
     );
   }
   return cleaned;
+}
+
+const COPY_ATTRIBUTION_RE =
+  /\b(?:copied\s+from|cloned\s+from|mirror(?:ed|ing)?\s+(?:of|from)|inspired\s+by\s+(?:competitor|upstream)|competitor\s+(?:feature|repo|product|source))\b/i;
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractSourceTokens(trackedSources?: readonly TrackedProductSource[]): string[] {
+  if (!trackedSources || trackedSources.length === 0) return [];
+  const genericHosts = new Set(["github.com", "gitlab.com", "bitbucket.org", "docs.example.com"]);
+  const tokens = new Set<string>();
+
+  for (const source of trackedSources) {
+    if (source.sourceId.length >= 3) tokens.add(source.sourceId);
+    if (source.label.length >= 4) tokens.add(source.label);
+    try {
+      const parsed = new URL(source.repoOrProductUrl);
+      if (!genericHosts.has(parsed.hostname) && parsed.hostname.length >= 4) {
+        tokens.add(parsed.hostname);
+      }
+      const segments = parsed.pathname.split("/").filter((s) => s.length >= 4);
+      if (segments.length >= 2) {
+        tokens.add(`${segments[0]}/${segments[1]}`);
+      }
+      for (const seg of segments) {
+        if (seg.length >= 5) tokens.add(seg);
+      }
+    } catch {
+      // Ignore malformed URLs during token extraction; schema/loader rejects them separately.
+    }
+  }
+  return [...tokens];
+}
+
+export function scanDownstreamMentions(
+  value: unknown,
+  trackedSources?: readonly TrackedProductSource[],
+): TaintFinding[] {
+  const findings: TaintFinding[] = [];
+  const sourceTokens = extractSourceTokens(trackedSources);
+  const tokenMatchers = sourceTokens.map((token) => ({
+    token,
+    regex: new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(token)}(?![A-Za-z0-9_-])`, "i"),
+  }));
+
+  walkStrings(value, "$", (str, nodePath) => {
+    const copyMatch = COPY_ATTRIBUTION_RE.exec(str);
+    if (copyMatch) {
+      findings.push({
+        kind: "clean_room_taint",
+        rule: "downstream_copy_or_competitor_phrase",
+        path: nodePath,
+        preview: maskMatch(copyMatch[0]),
+      });
+    }
+    for (const { token, regex } of tokenMatchers) {
+      const m = regex.exec(str);
+      if (m) {
+        findings.push({
+          kind: "clean_room_taint",
+          rule: "downstream_tracked_source_mention",
+          path: nodePath,
+          preview: maskMatch(token),
+        });
+      }
+    }
+  });
+
+  return findings;
 }

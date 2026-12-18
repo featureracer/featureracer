@@ -6,32 +6,36 @@ Policies are validated against `schemas/policy.schema.json` by `parsePolicy` in 
 
 `parsePolicy` rejects any configuration that weakens core safety rules:
 
-- `approvals.requireHumanApproval` must be `true`.
+- When `approvals.mode` is `"approval_required"`, `approvals.requireHumanApproval` must be `true`.
 - When `features.paidModelCalls` is `false`, `agents.maxBudgetUsd` must be `0`.
-- `approvals.allowedApprovers`, `github.allowedRepos`, and `agents.allowedCliBinaries` cannot contain `*` wildcards.
+- `approvals.automationPrincipal`, `approvals.allowedApprovers`, `github.allowedRepos`, and `agents.allowedCliBinaries` cannot contain `*` wildcards.
+- `intake.trackedSources` cannot have duplicate `sourceId` values or tainted repository/blob URLs, and `ingestionMode: "licensed_oss_reference"` is rejected unless BOTH `licenseClass === "permissive_oss"` AND `features.sourceCodeResearch === true`.
 - Policy objects cannot embed secret literals.
 
 ## Section Reference
 
 ### `features`
 
-| Field                      | Default | Effect when `false`                                              |
-| -------------------------- | ------- | ---------------------------------------------------------------- |
-| `liveCompetitorMonitoring` | `false` | Denies `live_web_scrape` signals                                 |
-| `sourceCodeResearch`       | `false` | Denies `competitor_source_code` signals                          |
-| `paidModelCalls`           | `false` | Denies paid API adapters (`openai-compatible`, `anthropic`)      |
-| `productionRepoWrites`     | `false` | Denies live GitHub writes; only `DryRunGitHubTransport` operates |
-| `externalCliAgents`        | `false` | Denies subprocess CLI adapters                                   |
+| Field                      | Default | Effect when `false`                                                          |
+| -------------------------- | ------- | ---------------------------------------------------------------------------- |
+| `liveCompetitorMonitoring` | `false` | Denies `live_web_scrape` signals                                             |
+| `sourceCodeResearch`       | `false` | Denies `competitor_source_code` signals and `licensed_oss_reference` sources |
+| `paidModelCalls`           | `false` | Denies paid API adapters (`openai-compatible`, `anthropic`)                  |
+| `productionRepoWrites`     | `false` | Denies live GitHub writes; only `DryRunGitHubTransport` operates             |
+| `externalCliAgents`        | `false` | Denies subprocess CLI adapters                                               |
 
 ### `intake`
 
 - `allowedSourceKinds`: Allowed signal categories (`synthetic_fixture`, `internal_prd`, `customer_feedback`, `public_docs`, `live_web_scrape`, `competitor_source_code`).
 - `maxSignalBytes`: Maximum canonical JSON byte size (`1024..262144`).
+- `trackedSources`: Optional array of tracked reference products (`sourceId`, `label`, `repoOrProductUrl`, `licenseClass`, `ingestionMode`, `enabled`, `publicDocsUrls`).
 
 ### `approvals`
 
-- `requireHumanApproval`: Must remain `true`.
-- `allowedApprovers`: Explicit GitHub user logins authorized to sign or reject specs.
+- `mode`: `"automated"` (default in `config/featureracer.default.json`) or `"approval_required"` (shown in `config/featureracer.example.json`).
+- `requireHumanApproval`: `false` for standing automated mode; required `true` when `mode === "approval_required"`.
+- `automationPrincipal`: Identity recorded on automated handoffs (`"featureracer-automation"`).
+- `allowedApprovers`: Explicit GitHub user logins authorized to sign, approve, or reject specs.
 - `handoffTtlSeconds`: Signed handoff lifetime (`60..86400` seconds).
 - `trustedKeyIds`: Optional allowlist of `ed25519:<16-hex>` key identifiers. When non-empty, both `signHandoff` and `verifyHandoff` enforce membership.
 

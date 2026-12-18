@@ -8,6 +8,7 @@ import {
   type PolicyDecision,
   type ProviderName,
   scanCleanRoomTaint,
+  scanDownstreamMentions,
   scanSecrets,
   validateAgainstSchema,
 } from "@featureracer/core";
@@ -66,6 +67,28 @@ export function evaluateIntelligenceIntake(
     return deny("SOURCE_KIND_NOT_ALLOWED", policyDigest, [
       `sourceKind "${sig.sourceKind}" is not permitted by policy.intake.allowedSourceKinds.`,
     ]);
+  }
+
+  if (sig.trackedSourceId) {
+    const source = policy.intake.trackedSources?.find((s) => s.sourceId === sig.trackedSourceId);
+    if (!source) {
+      return deny("TRACKED_SOURCE_UNKNOWN", policyDigest, [
+        `trackedSourceId "${sig.trackedSourceId}" is not registered in policy.intake.trackedSources.`,
+      ]);
+    }
+    if (!source.enabled) {
+      return deny("TRACKED_SOURCE_DISABLED", policyDigest, [
+        `Tracked source "${sig.trackedSourceId}" is disabled by policy.`,
+      ]);
+    }
+    if (
+      source.ingestionMode === "public_behavioral_only" &&
+      sig.sourceKind === "competitor_source_code"
+    ) {
+      return deny("TRACKED_SOURCE_CLEAN_ROOM_ONLY", policyDigest, [
+        `Tracked source "${sig.trackedSourceId}" permits public_behavioral_only ingestion.`,
+      ]);
+    }
   }
 
   const secrets = scanSecrets(sig);
@@ -129,6 +152,17 @@ export function evaluateSpecDraft(policy: FeatureRacerPolicy, spec: unknown): Po
     );
   }
 
+  const mentions = scanDownstreamMentions(typed, policy.intake.trackedSources);
+  if (mentions.length > 0) {
+    return deny(
+      "DOWNSTREAM_COMPETITOR_MENTION",
+      policyDigest,
+      mentions.map(
+        (f) => `Disallowed competitor or copy reference (${f.rule}) at ${f.path}: ${f.preview}`,
+      ),
+    );
+  }
+
   return allow("SPEC_ALLOWED", policyDigest);
 }
 
@@ -141,11 +175,24 @@ export function evaluateApproval(
   const policyDigest = computePolicyDigest(policy);
   const reasons: string[] = [];
 
-  if (actorType !== "User") {
-    reasons.push(`Approver "${actor}" has actorType "${actorType}"; only human "User" is allowed.`);
-  }
-  if (!policy.approvals.allowedApprovers.includes(actor)) {
-    reasons.push(`Actor "${actor}" is not in approvals.allowedApprovers.`);
+  if (actorType === "User") {
+    if (!policy.approvals.allowedApprovers.includes(actor)) {
+      reasons.push(`Actor "${actor}" is not in approvals.allowedApprovers.`);
+    }
+  } else if (actorType === "Automation") {
+    if (policy.approvals.mode !== "automated" || policy.approvals.requireHumanApproval) {
+      reasons.push(
+        "Automation approval is disabled because policy requires human approval (approvals.mode=approval_required).",
+      );
+    } else if (actor !== policy.approvals.automationPrincipal) {
+      reasons.push(
+        `Automation actor "${actor}" does not match approvals.automationPrincipal "${policy.approvals.automationPrincipal}".`,
+      );
+    }
+  } else {
+    reasons.push(
+      `Approver "${actor}" has actorType "${actorType}"; only "User" or authorized "Automation" is allowed.`,
+    );
   }
   if (reasons.length > 0) {
     return deny("APPROVAL_UNAUTHORIZED", policyDigest, reasons);
@@ -249,6 +296,11 @@ export function evaluatePatch(
     }
     for (const finding of scanCleanRoomTaint(file.addedContent, { allowSourceCode: true })) {
       reasons.push(`Clean-room violation (${finding.rule}) in "${file.path}": ${finding.preview}`);
+    }
+    for (const finding of scanDownstreamMentions(file.addedContent, policy.intake.trackedSources)) {
+      reasons.push(
+        `Downstream competitor mention (${finding.rule}) in "${file.path}": ${finding.preview}`,
+      );
     }
   }
 

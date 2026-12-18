@@ -1,45 +1,65 @@
-# Feature Racer
+<p align="center">
+  <img src="assets/banner.svg" alt="Feature Racer — Clean-Room Product Intelligence to Independent Feature Engineering" width="960" />
+</p>
 
-Self-hostable GitHub bot, split-privilege GitHub Action, and CLI platform that transforms approved product intelligence into independently engineered features across a strict clean-room boundary.
+<h1 align="center">Feature Racer</h1>
 
-## Architecture Overview
+<p align="center">
+  <strong>Automated clean-room engineering bot, split-privilege GitHub Action, and CLI that turns multi-source release intelligence into verified, original GitHub Draft PRs.</strong>
+</p>
 
-Feature Racer enforces a three-zone boundary so product intelligence never leaks third-party implementation details into feature code, and coding agents never hold signing keys or repository write tokens.
+<p align="center">
+  <a href="docs/clean-room-methodology.md">Clean-Room Architecture</a> ·
+  <a href="docs/reference-catalog.md">Reference Catalog</a> ·
+  <a href="docs/configuration.md">Policy & Modes</a> ·
+  <a href="docs/github-bot.md">GitHub Bot & Action</a> ·
+  <a href="SECURITY.md">Security Model</a>
+</p>
 
-```text
-[Zone A: Intake & Synthesis]
-  IntelligenceSignal -> policy & clean-room taint filter -> CleanRoomSpec
-          |
-          v  (human maintainer approval + Ed25519 signature)
-[Signed Handoff Airgap]
-  SignedHandoff (policyDigest, specDigest, payloadDigest, TTL, keyId)
-          |
-          v  (fail-closed Ed25519 & taint re-verification)
-[Zone B: Isolated Engineering & Verification]
-  IsolatedSandbox (git clone, sanitized env, zero secrets)
-    -> CodingAgentAdapter (synthetic offline default)
-    -> Deterministic verifier (path rules, secret scan, required checks)
-    -> VerificationReceipt
-          |
-          v
-[Zone C: Provenance & Draft PR Publication]
-  ProvenanceLedger (append-only SHA-256 chain + optional Ed25519 entry sigs)
-    -> DryRunGitHubTransport (default) or authorized RestGitHubTransport
+---
+
+> [!IMPORTANT]
+> **Clean-room engineering and zero-competitor-mention guarantee:** Competitor/reference tracking (`trackedSources`, `releaseTag`, product names, URLs) stays strictly inside Zone A intake and private audit logs. Every downstream `CleanRoomSpec`, signed handoff, generated source file, test, issue comment, and Draft PR is written as standalone first-party work with deterministic leak-scanning (`scanDownstreamMentions`) enforcing zero competitor names, URLs, or copying language.
+
+## How It Works
+
+Feature Racer supports **automated end-to-end execution by default** (`approvals.mode: "automated"`), with an **optional human approval/rejection gate** (`approvals.mode: "approval_required"`) triggered via `@featureracer approve` / `@featureracer reject`.
+
+```mermaid
+flowchart LR
+    S["Multi-Source Release Signals (Zone A)"] --> F["Schema, Secret, Taint & License Gates"]
+    F --> D["Behavioral CleanRoomSpec (Opaque Digests Only)"]
+    D --> M{"Policy approvals.mode"}
+    M -->|automated default| AS["Sign Handoff (Automation Principal)"]
+    M -->|approval_required| HM["Wait for Maintainer @featureracer approve / reject"]
+    HM -->|approve| HS["Sign Handoff (Human User)"]
+    AS --> AG["Ed25519 Airgap Verification"]
+    HS --> AG
+    AG --> B["Zone B Isolated Sandbox + Agent + Deterministic Checks"]
+    B --> L["Hash-Chained Provenance Ledger + Draft PR (Zero Competitor Mentions)"]
 ```
+
+## Multi-Source Release Review
+
+Track multiple upstream products and per-release versions (`intake.trackedSources[]` + `releaseTag`) in `config/featureracer.default.json`:
+
+- **License-aware rules:** `public_behavioral_only` is mandatory for proprietary or non-permissive products; `licensed_oss_reference` is rejected at policy load unless `licenseClass === "permissive_oss"` AND `features.sourceCodeResearch === true`.
+- **Multi-signal synthesis:** `draftCleanRoomSpecFromSignals` merges behavioral capabilities from multiple tracked releases into a single clean-room `CleanRoomSpec` carrying only opaque SHA-256 `provenanceRefs`.
+- **Downstream cleanliness:** `evaluateSpecDraft`, `evaluatePatch`, and `renderDraftPrBody` run `scanSecrets`, `scanCleanRoomTaint`, and `scanDownstreamMentions` fail-closed before any agent runs or PR renders.
 
 ## Safety Kill-Switches (Default Policy)
 
-Every live external capability is disabled by default in `config/featureracer.default.json`:
+Every live network, paid model, external CLI, and write capability defaults to `false`:
 
-| Flag                                | Default | Purpose                                               |
-| ----------------------------------- | ------- | ----------------------------------------------------- |
-| `features.liveCompetitorMonitoring` | `false` | Blocks `live_web_scrape` signals during intake        |
-| `features.sourceCodeResearch`       | `false` | Blocks `competitor_source_code` signals during intake |
-| `features.paidModelCalls`           | `false` | Blocks paid LLM API adapters and enforces `$0` budget |
-| `features.productionRepoWrites`     | `false` | Blocks live GitHub REST writes (dry-run only)         |
-| `features.externalCliAgents`        | `false` | Blocks subprocess CLI agent execution                 |
+| Flag                                | Default | Protection                                                   |
+| ----------------------------------- | ------- | ------------------------------------------------------------ |
+| `features.liveCompetitorMonitoring` | `false` | Blocks `live_web_scrape` signals                             |
+| `features.sourceCodeResearch`       | `false` | Blocks `competitor_source_code` and `licensed_oss_reference` |
+| `features.paidModelCalls`           | `false` | Blocks paid LLM API adapters and enforces `$0` budget        |
+| `features.productionRepoWrites`     | `false` | Restricts GitHub transport to `DryRunGitHubTransport`        |
+| `features.externalCliAgents`        | `false` | Blocks subprocess CLI coding agents                          |
 
-## Quickstart (Offline Synthetic Mode)
+## Quickstart (Offline Synthetic Demo)
 
 Requires Node.js 24, Git, and pnpm.
 
@@ -49,40 +69,51 @@ pnpm run check
 pnpm run demo
 ```
 
-`pnpm run check` runs Biome lint/format verification, TypeScript typechecking (`tsc --noEmit`), the full `node:test` suite, `esbuild` bundling (`dist/cli.js`, `dist/action/index.js`, `dist/bot/server.js`), and the built CLI smoke test.
+`pnpm run check` verifies Biome lint/formatting, `tsc --noEmit`, the full `node:test` suite, `esbuild` bundles (`dist/cli.js`, `dist/action/index.js`, `dist/bot/server.js`), and the compiled CLI smoke test.
 
-## CLI Commands
+## CLI Reference
 
 ```sh
+# Initialize local policy and 0600 Ed25519 signing keys
 node dist/cli.js init --dir .featureracer
+
+# Validate policy invariants, approval mode, and tracked sources
 node dist/cli.js policy check --config config/featureracer.default.json
-node dist/cli.js intake --intel fixtures/intelligence/approved-rate-limit-header.json --out spec.json
+
+# Synthesize a single behavioral CleanRoomSpec from multiple release signals
+node dist/cli.js intake \
+  --intel fixtures/intelligence/approved-rate-limit-header.json \
+  --intel fixtures/intelligence/approved-retry-jitter-guidance.json \
+  --out spec.json
+
+# Human approval path (when approvals.mode is "approval_required")
 node dist/cli.js approve --spec spec.json --approver maintainer --key .featureracer/keys/handoff.private.pem --out handoff.json
+
+# Verify handoff and run isolated Zone B engineering + checks
 node dist/cli.js verify-handoff --handoff handoff.json --pubkey .featureracer/keys/handoff.public.pem
 node dist/cli.js run --handoff handoff.json --pubkey .featureracer/keys/handoff.public.pem --repo fixtures/target-repo --ledger provenance.jsonl
+
+# Verify tamper-evident provenance ledger
 node dist/cli.js provenance verify --ledger provenance.jsonl --pubkey .featureracer/keys/handoff.public.pem
+
+# Run complete multi-source automated offline showcase
 node dist/cli.js demo
 ```
 
-## Repository Structure
+## GitHub Workflows & Self-Hosted Bot
 
-- `packages/core`: Canonical JSON, SHA-256 digests, draft 2020-12 JSON schema validator, secret/taint/path sanitizers.
-- `packages/policy`: Policy loader, immutable safety invariants, and fail-closed stage evaluators.
-- `packages/handoff`: Ed25519 key management, clean-room spec drafting, handoff signing, and envelope verification.
-- `packages/provenance`: Append-only SHA-256 hash-chained JSONL ledger and Markdown provenance manifest builder.
-- `packages/agents`: Provider-agnostic coding-agent registry (`synthetic`, `openai-compatible`, `anthropic`, `external-cli`).
-- `packages/runner`: Ephemeral isolated git sandboxes, sanitized check execution, and end-to-end pipeline orchestration.
-- `packages/github`: Bot command parser, HMAC webhook verifier, delivery deduplicator, dry-run/REST transports, and split-job phase runner.
-- `apps/cli`: Self-contained operator CLI.
-- `apps/github-bot`: Self-hosted HTTP webhook server and GitHub Action entrypoint (`action.yml`).
-- `schemas/`, `prompts/`, `config/`, `fixtures/`: Versioned contracts, agent prompts, default configurations, and synthetic test data.
+- **Automated split-job workflow (default):** [examples/workflows/featureracer-automated.yml](examples/workflows/featureracer-automated.yml) runs `intake -> sign -> engineer -> publish` with empty top-level `permissions: {}`.
+- **Approval-gated workflow (optional):** [examples/workflows/featureracer.yml](examples/workflows/featureracer.yml) supports `@featureracer propose`, `@featureracer approve`, and `@featureracer reject` comment gates.
+- **Self-hosted webhook server:** `FEATURERACER_WEBHOOK_SECRET="..." node dist/cli.js bot serve --port 8787` verifies HMAC-SHA256 webhook signatures and deduplicates deliveries.
 
-## Documentation
+## Repository Layout
 
-- [Architecture](docs/architecture.md)
-- [Configuration and Policy Reference](docs/configuration.md)
-- [Provider Adapters](docs/providers.md)
-- [GitHub Bot and Action Deployment](docs/github-bot.md)
-- [Implementation Backlog](docs/backlog.md)
-- [ADR 0001: Architecture and Assumptions](docs/adr/0001-architecture-and-assumptions.md)
-- [Security Policy](SECURITY.md)
+- `packages/core`: Canonical JSON, SHA-256 digests, draft 2020-12 schema validator, secret/taint/downstream-mention/path scanners.
+- `packages/policy`: Policy loader, tracked-source license invariants, automated/approval gate evaluators.
+- `packages/handoff`: Ed25519 keys, multi-signal clean-room spec synthesizer, handoff signer & verifier.
+- `packages/provenance`: Append-only SHA-256 hash-chained JSONL ledger and PR receipt builder.
+- `packages/agents`: Provider-agnostic registry (`synthetic`, `openai-compatible`, `anthropic`, `external-cli`).
+- `packages/runner`: Ephemeral `IsolatedSandbox`, sanitized `execFile` verifier, and automated/manual pipeline orchestrator.
+- `packages/github`: Command parser, HMAC webhook verifier, delivery deduplicator, dry-run/REST transports, and split-phase Action runner.
+- `apps/cli` & `apps/github-bot`: Operator CLI, webhook server, and GitHub Action (`action.yml`).
+- `schemas/`, `prompts/`, `config/`, `fixtures/`, `assets/`, `docs/`.
