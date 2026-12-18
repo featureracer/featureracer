@@ -35,6 +35,7 @@ export function loadAgentPrompt(filename = "feature-engineer.md"): {
 } {
   const candidates = [
     new URL(`../../../prompts/${filename}`, import.meta.url),
+    new URL(`../../prompts/${filename}`, import.meta.url),
     new URL(`../prompts/${filename}`, import.meta.url),
     join(process.cwd(), "prompts", filename),
   ];

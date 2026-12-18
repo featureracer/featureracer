@@ -489,6 +489,466 @@ test("createProviderRegistry accepts https and localhost endpoints and rejects i
 });
 `;
 
+const EVENT_ROUTINE_BUS_MODULE_SOURCE = `/**
+ * Dispatches domain events to registered routine handlers with recursion depth guards,
+ * per-subscriber failure isolation, and a bounded dispatch audit log.
+ *
+ * @param {{ maxDepth?: number; maxAuditEntries?: number }} [options]
+ */
+export function createEventRoutineBus(options = {}) {
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+  const { maxDepth = 4, maxAuditEntries = 200 } = options;
+  if (!Number.isInteger(maxDepth) || maxDepth < 1) {
+    throw new RangeError("maxDepth must be a positive integer");
+  }
+  if (!Number.isInteger(maxAuditEntries) || maxAuditEntries < 1) {
+    throw new RangeError("maxAuditEntries must be a positive integer");
+  }
+
+  /** @type {Map<string, Map<string, (payload: unknown, ctx: { eventType: string; routineId: string; depth: number }) => unknown>>} */
+  const subscriptions = new Map();
+  /** @type {Array<{ eventType: string; depth: number; dispatched: number; failed: number; emittedAt: string }>} */
+  const audit = [];
+  let activeDepth = 0;
+
+  function assertNonEmptyString(value, label) {
+    if (typeof value !== "string" || value.trim().length === 0) {
+      throw new TypeError(\`\${label} must be a non-empty string\`);
+    }
+    return value.trim();
+  }
+
+  function recordAudit(entry) {
+    audit.push(Object.freeze(entry));
+    while (audit.length > maxAuditEntries) {
+      audit.shift();
+    }
+  }
+
+  return {
+    subscribe(eventType, routineId, handler) {
+      const eventKey = assertNonEmptyString(eventType, "eventType");
+      const routineKey = assertNonEmptyString(routineId, "routineId");
+      if (typeof handler !== "function") {
+        throw new TypeError("handler must be a function");
+      }
+      let routines = subscriptions.get(eventKey);
+      if (!routines) {
+        routines = new Map();
+        subscriptions.set(eventKey, routines);
+      }
+      routines.set(routineKey, handler);
+      return () => {
+        const current = subscriptions.get(eventKey);
+        if (!current) return false;
+        const removed = current.delete(routineKey);
+        if (current.size === 0) {
+          subscriptions.delete(eventKey);
+        }
+        return removed;
+      };
+    },
+
+    unsubscribe(eventType, routineId) {
+      const eventKey = assertNonEmptyString(eventType, "eventType");
+      const routineKey = assertNonEmptyString(routineId, "routineId");
+      const routines = subscriptions.get(eventKey);
+      if (!routines) return false;
+      const removed = routines.delete(routineKey);
+      if (routines.size === 0) {
+        subscriptions.delete(eventKey);
+      }
+      return removed;
+    },
+
+    emit(eventType, payload = undefined, emitOptions = {}) {
+      const eventKey = assertNonEmptyString(eventType, "eventType");
+      if (!emitOptions || typeof emitOptions !== "object" || Array.isArray(emitOptions)) {
+        throw new TypeError("emitOptions must be a plain object");
+      }
+      const depth =
+        emitOptions.depth !== undefined ? emitOptions.depth : activeDepth + 1;
+      if (!Number.isInteger(depth) || depth < 1) {
+        throw new RangeError("depth must be a positive integer");
+      }
+      if (depth > maxDepth) {
+        throw new RangeError(\`Routine dispatch depth \${depth} exceeds maxDepth (\${maxDepth})\`);
+      }
+
+      const routines = subscriptions.get(eventKey);
+      const snapshot = routines ? [...routines.entries()] : [];
+      /** @type {Array<{ routineId: string; status: "fulfilled" | "rejected"; value?: unknown; reason?: string }>} */
+      const results = [];
+      let failed = 0;
+
+      const prevDepth = activeDepth;
+      activeDepth = depth;
+      try {
+        for (const [routineId, handler] of snapshot) {
+          try {
+            const value = handler(payload, Object.freeze({ eventType: eventKey, routineId, depth }));
+            results.push(Object.freeze({ routineId, status: "fulfilled", value }));
+          } catch (error) {
+            failed += 1;
+            const reason = error instanceof Error ? error.message : String(error);
+            results.push(Object.freeze({ routineId, status: "rejected", reason }));
+          }
+        }
+      } finally {
+        activeDepth = prevDepth;
+      }
+
+      recordAudit({
+        eventType: eventKey,
+        depth,
+        dispatched: snapshot.length,
+        failed,
+        emittedAt: new Date().toISOString(),
+      });
+
+      return Object.freeze({
+        eventType: eventKey,
+        depth,
+        dispatched: snapshot.length,
+        failed,
+        results: Object.freeze(results),
+      });
+    },
+
+    listSubscriptions() {
+      const list = [];
+      for (const [eventType, routines] of subscriptions.entries()) {
+        for (const routineId of routines.keys()) {
+          list.push(Object.freeze({ eventType, routineId }));
+        }
+      }
+      return Object.freeze(list);
+    },
+
+    auditLog() {
+      return Object.freeze([...audit]);
+    },
+  };
+}
+`;
+
+const EVENT_ROUTINE_BUS_TEST_SOURCE = `import assert from "node:assert/strict";
+import test from "node:test";
+import { createEventRoutineBus } from "../src/index.js";
+
+test("createEventRoutineBus fans out events, isolates errors, and unsubscribes", () => {
+  const bus = createEventRoutineBus({ maxAuditEntries: 2 });
+  const seen = [];
+
+  const offFirst = bus.subscribe("task.completed", "notifier", (payload) => {
+    seen.push(payload.id);
+    return "notified";
+  });
+  bus.subscribe("task.completed", "failing-hook", () => {
+    throw new Error("downstream hook timeout");
+  });
+  bus.subscribe("task.completed", "archiver", (payload) => {
+    seen.push(\`archived:\${payload.id}\`);
+    return "archived";
+  });
+
+  const summary = bus.emit("task.completed", { id: "job-7" });
+  assert.equal(summary.dispatched, 3);
+  assert.equal(summary.failed, 1);
+  assert.equal(summary.depth, 1);
+  assert.deepEqual(seen, ["job-7", "archived:job-7"]);
+  assert.equal(Object.isFrozen(summary), true);
+
+  assert.equal(offFirst(), true);
+  assert.equal(offFirst(), false);
+  assert.equal(bus.unsubscribe("task.completed", "archiver"), true);
+  assert.equal(bus.listSubscriptions().length, 1);
+
+  bus.emit("task.completed", { id: "job-8" });
+  bus.emit("task.completed", { id: "job-9" });
+  assert.equal(bus.auditLog().length, 2);
+});
+
+test("createEventRoutineBus blocks recursive routine loops beyond maxDepth", () => {
+  const bus = createEventRoutineBus({ maxDepth: 2 });
+  bus.subscribe("chain.step", "self", (count) => {
+    return bus.emit("chain.step", count + 1);
+  });
+
+  const outcome = bus.emit("chain.step", 1);
+  assert.equal(outcome.failed, 1);
+  assert.match(outcome.results[0].reason, /exceeds maxDepth/);
+
+  assert.throws(() => bus.emit("chain.step", 0, { depth: 3 }), RangeError);
+  assert.throws(() => bus.subscribe("", "id", () => {}), TypeError);
+  assert.throws(() => bus.subscribe("evt", "id", "not-fn"), TypeError);
+});
+`;
+
+const SCOPED_TOKEN_STORE_MODULE_SOURCE = `import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+
+/**
+ * Manages scoped credentials with SHA-256 hash-only storage, per-account quotas,
+ * expiry enforcement, and atomic rotation.
+ *
+ * @param {{ maxActivePerAccount?: number; prefix?: string; now?: () => number }} [options]
+ */
+export function createScopedTokenStore(options = {}) {
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+  const { maxActivePerAccount = 5, prefix = "lhb_tok_", now = () => Date.now() } = options;
+  if (!Number.isInteger(maxActivePerAccount) || maxActivePerAccount < 1) {
+    throw new RangeError("maxActivePerAccount must be a positive integer");
+  }
+  if (typeof prefix !== "string" || prefix.trim().length === 0) {
+    throw new TypeError("prefix must be a non-empty string");
+  }
+  if (typeof now !== "function") {
+    throw new TypeError("now must be a function");
+  }
+
+  /** @type {Map<string, { tokenId: string; accountId: string; scopes: readonly string[]; label: string; digestHex: string; createdAt: number; expiresAt: number | null; revokedAt: number | null }>} */
+  const records = new Map();
+
+  function assertNonEmptyString(value, label) {
+    if (typeof value !== "string" || value.trim().length === 0) {
+      throw new TypeError(\`\${label} must be a non-empty string\`);
+    }
+    return value.trim();
+  }
+
+  function normalizeScopes(scopes) {
+    if (!Array.isArray(scopes) || scopes.length === 0) {
+      throw new TypeError("scopes must be a non-empty array of strings");
+    }
+    const normalized = new Set();
+    for (const scope of scopes) {
+      normalized.add(assertNonEmptyString(scope, "scope"));
+    }
+    return Object.freeze([...normalized].sort());
+  }
+
+  function hashToken(rawValue) {
+    return createHash("sha256").update(rawValue, "utf8").digest("hex");
+  }
+
+  function isActiveAt(record, timestamp) {
+    if (record.revokedAt !== null) return false;
+    if (record.expiresAt !== null && timestamp >= record.expiresAt) return false;
+    return true;
+  }
+
+  function toPublicMetadata(record) {
+    return Object.freeze({
+      tokenId: record.tokenId,
+      accountId: record.accountId,
+      scopes: record.scopes,
+      label: record.label,
+      createdAt: record.createdAt,
+      expiresAt: record.expiresAt,
+      revokedAt: record.revokedAt,
+    });
+  }
+
+  function createRecord({ accountId, scopes, label, ttlMs, currentTime }) {
+    if (ttlMs !== null && (!Number.isInteger(ttlMs) || ttlMs <= 0)) {
+      throw new RangeError("ttlMs must be null or a positive integer");
+    }
+    const tokenId = \`tok_\${randomBytes(8).toString("hex")}\`;
+    const rawValue = \`\${prefix}\${randomBytes(24).toString("hex")}\`;
+    const record = {
+      tokenId,
+      accountId,
+      scopes,
+      label,
+      digestHex: hashToken(rawValue),
+      createdAt: currentTime,
+      expiresAt: ttlMs === null ? null : currentTime + ttlMs,
+      revokedAt: null,
+    };
+    records.set(tokenId, record);
+    return Object.freeze({
+      token: rawValue,
+      metadata: toPublicMetadata(record),
+    });
+  }
+
+  function activeCountFor(accountId, currentTime) {
+    let count = 0;
+    for (const record of records.values()) {
+      if (record.accountId === accountId && isActiveAt(record, currentTime)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  return {
+    issue(input) {
+      if (!input || typeof input !== "object" || Array.isArray(input)) {
+        throw new TypeError("issue input must be a plain object");
+      }
+      const accountId = assertNonEmptyString(input.accountId, "accountId");
+      const scopes = normalizeScopes(input.scopes);
+      const label = input.label === undefined ? "" : String(input.label).trim();
+      const ttlMs = input.ttlMs === undefined ? null : input.ttlMs;
+      const currentTime = now();
+
+      if (activeCountFor(accountId, currentTime) >= maxActivePerAccount) {
+        throw new RangeError(\`Account "\${accountId}" reached maxActivePerAccount (\${maxActivePerAccount})\`);
+      }
+
+      return createRecord({ accountId, scopes, label, ttlMs, currentTime });
+    },
+
+    verify(rawValue, requiredScope = null) {
+      if (typeof rawValue !== "string" || rawValue.length === 0) {
+        return Object.freeze({ valid: false, reason: "missing_token" });
+      }
+      if (requiredScope !== null && (typeof requiredScope !== "string" || requiredScope.trim().length === 0)) {
+        throw new TypeError("requiredScope must be null or a non-empty string");
+      }
+
+      const candidateBuf = Buffer.from(hashToken(rawValue), "hex");
+      /** @type {typeof records extends Map<string, infer V> ? V | null : never} */
+      let matched = null;
+      for (const record of records.values()) {
+        const storedBuf = Buffer.from(record.digestHex, "hex");
+        if (storedBuf.length === candidateBuf.length && timingSafeEqual(storedBuf, candidateBuf)) {
+          matched = record;
+        }
+      }
+      if (!matched) {
+        return Object.freeze({ valid: false, reason: "unknown_token" });
+      }
+
+      const currentTime = now();
+      if (matched.revokedAt !== null) {
+        return Object.freeze({ valid: false, reason: "revoked" });
+      }
+      if (matched.expiresAt !== null && currentTime >= matched.expiresAt) {
+        return Object.freeze({ valid: false, reason: "expired" });
+      }
+      if (requiredScope !== null && !matched.scopes.includes(requiredScope.trim())) {
+        return Object.freeze({ valid: false, reason: "insufficient_scope" });
+      }
+
+      return Object.freeze({
+        valid: true,
+        metadata: toPublicMetadata(matched),
+      });
+    },
+
+    rotate(tokenId, rotateOptions = {}) {
+      const key = assertNonEmptyString(tokenId, "tokenId");
+      if (!rotateOptions || typeof rotateOptions !== "object" || Array.isArray(rotateOptions)) {
+        throw new TypeError("rotateOptions must be a plain object");
+      }
+      const existing = records.get(key);
+      const currentTime = now();
+      if (!existing || !isActiveAt(existing, currentTime)) {
+        throw new RangeError(\`Cannot rotate inactive or unknown token "\${key}"\`);
+      }
+
+      const ttlMs =
+        rotateOptions.ttlMs !== undefined
+          ? rotateOptions.ttlMs
+          : existing.expiresAt === null
+            ? null
+            : Math.max(1, existing.expiresAt - currentTime);
+
+      existing.revokedAt = currentTime;
+      return createRecord({
+        accountId: existing.accountId,
+        scopes: existing.scopes,
+        label: existing.label,
+        ttlMs,
+        currentTime,
+      });
+    },
+
+    revoke(tokenId) {
+      const key = assertNonEmptyString(tokenId, "tokenId");
+      const existing = records.get(key);
+      if (!existing || existing.revokedAt !== null) return false;
+      existing.revokedAt = now();
+      return true;
+    },
+
+    listAccountTokens(accountId) {
+      const accountKey = assertNonEmptyString(accountId, "accountId");
+      const list = [];
+      for (const record of records.values()) {
+        if (record.accountId === accountKey) {
+          list.push(toPublicMetadata(record));
+        }
+      }
+      return Object.freeze(list);
+    },
+  };
+}
+`;
+
+const SCOPED_TOKEN_STORE_TEST_SOURCE = `import assert from "node:assert/strict";
+import test from "node:test";
+import { createScopedTokenStore } from "../src/index.js";
+
+test("createScopedTokenStore issues hash-only credentials, checks scopes, and enforces expiry", () => {
+  let clock = 1000;
+  const store = createScopedTokenStore({ maxActivePerAccount: 2, now: () => clock });
+
+  const issued = store.issue({
+    accountId: "acct-alpha",
+    scopes: ["monitor:read", "status:read"],
+    label: "readonly-monitor",
+    ttlMs: 500,
+  });
+  assert.ok(issued.token.startsWith("lhb_tok_"));
+  assert.equal(Object.isFrozen(issued), true);
+  assert.equal("digestHex" in issued.metadata, false);
+
+  const valid = store.verify(issued.token, "monitor:read");
+  assert.equal(valid.valid, true);
+  assert.equal(valid.metadata.label, "readonly-monitor");
+
+  assert.equal(store.verify(issued.token, "admin:write").reason, "insufficient_scope");
+  assert.equal(store.verify("lhb_tok_invalid").reason, "unknown_token");
+
+  const listed = store.listAccountTokens("acct-alpha");
+  assert.equal(listed.length, 1);
+  assert.equal("token" in listed[0], false);
+
+  clock = 1500;
+  assert.equal(store.verify(issued.token).reason, "expired");
+});
+
+test("createScopedTokenStore enforces per-account quotas and rotates atomically at full capacity", () => {
+  let clock = 5000;
+  const store = createScopedTokenStore({ maxActivePerAccount: 1, now: () => clock });
+
+  const first = store.issue({ accountId: "acct-beta", scopes: ["monitor:read"] });
+  assert.throws(
+    () => store.issue({ accountId: "acct-beta", scopes: ["monitor:read"] }),
+    RangeError,
+  );
+
+  clock = 5100;
+  const rotated = store.rotate(first.metadata.tokenId);
+  assert.equal(store.verify(first.token).reason, "revoked");
+  assert.equal(store.verify(rotated.token, "monitor:read").valid, true);
+
+  assert.equal(store.revoke(rotated.metadata.tokenId), true);
+  assert.equal(store.revoke(rotated.metadata.tokenId), false);
+  assert.equal(store.verify(rotated.token).reason, "revoked");
+
+  assert.throws(() => store.issue({ accountId: "", scopes: ["read"] }), TypeError);
+  assert.throws(() => store.issue({ accountId: "acct-beta", scopes: [] }), TypeError);
+});
+`;
+
 type SyntheticTemplate = {
   exportLine: string;
   moduleSource: string;
@@ -526,6 +986,18 @@ const SYNTHETIC_TEMPLATES: Record<string, SyntheticTemplate> = {
     moduleSource: PROVIDER_REGISTRY_MODULE_SOURCE,
     testPath: "test/provider-registry.test.js",
     testSource: PROVIDER_REGISTRY_TEST_SOURCE,
+  },
+  "src/event-routine-bus.js": {
+    exportLine: 'export { createEventRoutineBus } from "./event-routine-bus.js";',
+    moduleSource: EVENT_ROUTINE_BUS_MODULE_SOURCE,
+    testPath: "test/event-routine-bus.test.js",
+    testSource: EVENT_ROUTINE_BUS_TEST_SOURCE,
+  },
+  "src/scoped-token-store.js": {
+    exportLine: 'export { createScopedTokenStore } from "./scoped-token-store.js";',
+    moduleSource: SCOPED_TOKEN_STORE_MODULE_SOURCE,
+    testPath: "test/scoped-token-store.test.js",
+    testSource: SCOPED_TOKEN_STORE_TEST_SOURCE,
   },
 };
 

@@ -287,6 +287,17 @@ test("license governance resolves always_clean_room vs license_aware and enforce
     "clean_room_required",
   );
 
+  // Mixed/compound SPDX licenses (e.g. Apache-2.0 root + proprietary enterprise subpackage)
+  // ALWAYS force clean-room even if mistakenly labeled permissive_oss with licensed_oss_reference.
+  const mixedLicenseSource = {
+    ...mitSource,
+    sourceId: "mixed-enterprise-ref",
+    spdxLicense: "Apache-2.0 AND LicenseRef-Enterprise",
+  };
+  const mixedRule = resolveSourceLicenseRule(awarePolicy, mixedLicenseSource);
+  assert.equal(mixedRule.effectiveMode, "clean_room_required");
+  assert.equal(mixedRule.codeReuseAllowed, false);
+
   // evaluatePatch requires THIRD_PARTY_NOTICES.md / NOTICE containing SPDX ID for permissive reuse
   const missingNotice = evaluatePatch(awarePolicy, {
     files: [

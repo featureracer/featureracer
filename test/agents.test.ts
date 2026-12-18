@@ -275,7 +275,7 @@ test("SyntheticCodingAgent implements src/tool-approval.js with passing node:tes
   }
 });
 
-test("SyntheticCodingAgent implements schedule-store, context-monitor, and provider-registry cleanly", async () => {
+test("SyntheticCodingAgent implements runtime templates cleanly", async () => {
   const cases = [
     {
       intelId: "intel-schedule-store",
@@ -297,6 +297,20 @@ test("SyntheticCodingAgent implements schedule-store, context-monitor, and provi
       targetModule: "src/provider-registry.js",
       exportLine: 'export { createProviderRegistry } from "./provider-registry.js";',
       testPath: "test/provider-registry.test.js",
+    },
+    {
+      intelId: "intel-event-routine-bus",
+      title: "Event routine dispatch bus",
+      targetModule: "src/event-routine-bus.js",
+      exportLine: 'export { createEventRoutineBus } from "./event-routine-bus.js";',
+      testPath: "test/event-routine-bus.test.js",
+    },
+    {
+      intelId: "intel-scoped-token-store",
+      title: "Scoped API token store",
+      targetModule: "src/scoped-token-store.js",
+      exportLine: 'export { createScopedTokenStore } from "./scoped-token-store.js";',
+      testPath: "test/scoped-token-store.test.js",
     },
   ];
 

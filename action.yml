@@ -31,6 +31,9 @@ inputs:
   reason:
     description: Optional approval note (sign phase)
     required: false
+  actor-type:
+    description: Optional approval actor type (User or Automation) for sign phase
+    required: false
   github-token:
     description: Least-privilege token for publish phase when productionRepoWrites is enabled
     required: false
