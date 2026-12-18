@@ -5,7 +5,7 @@ branding:
   color: green
 inputs:
   phase:
-    description: Exactly one of intake, sign, engineer, or publish
+    description: Exactly one of intake, sign, engineer, publish, or review
     required: true
   policy-path:
     description: Optional path to Feature Racer policy JSON
@@ -59,8 +59,17 @@ inputs:
     description: Optional approval actor type (User or Automation) for sign phase
     required: false
   github-token:
-    description: Least-privilege token for publish phase when productionRepoWrites is enabled
+    description: Least-privilege token for publish or review phase when productionRepoWrites is enabled
     required: false
+  pr-number:
+    description: Optional single pull request number to review (review phase)
+    required: false
+  reviewer-token:
+    description: Optional distinct reviewer token for formal APPROVE reviews (review phase)
+    required: false
+  branch-prefix:
+    description: Only review open PRs whose head branch starts with this prefix
+    default: featureracer/
 outputs:
   has_signal:
     description: Whether intake produced a specification packet ("true" or "false")
@@ -68,6 +77,10 @@ outputs:
     description: Digest-bound base64 packet for the next split-privilege phase
   pr_url:
     description: Draft PR URL emitted by publish
+  pr_number:
+    description: Pull request number emitted by publish
+  review_summary:
+    description: JSON summary of automated PR review/fix/merge outcomes (review phase)
 runs:
   using: node24
   main: dist/action/index.js

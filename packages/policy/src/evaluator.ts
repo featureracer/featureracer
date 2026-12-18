@@ -375,3 +375,67 @@ export function evaluatePublish(
   }
   return allow("LIVE_PUBLISH_ALLOWED", policyDigest);
 }
+
+export function evaluatePrAutomation(
+  policy: FeatureRacerPolicy,
+  request: {
+    mode: "dry_run" | "live";
+    repository: string;
+    action: "review" | "fix" | "approve" | "ready" | "merge";
+    verificationPassed?: boolean;
+  },
+): PolicyDecision {
+  const policyDigest = computePolicyDigest(policy);
+
+  if (!policy.github.allowedRepos.includes(request.repository)) {
+    return deny("REPO_NOT_ALLOWED", policyDigest, [
+      `Repository "${request.repository}" is not in github.allowedRepos.`,
+    ]);
+  }
+  if (request.mode === "live" && !policy.features.productionRepoWrites) {
+    return deny("PRODUCTION_WRITES_DISABLED", policyDigest, [
+      "Live repository writes are disabled (features.productionRepoWrites is false).",
+    ]);
+  }
+
+  const auto = policy.github.prAutomation;
+  if (request.action === "fix" && !auto?.autoFix) {
+    return deny("PR_AUTO_FIX_DISABLED", policyDigest, [
+      "Autonomous PR fix is disabled (github.prAutomation.autoFix is false).",
+    ]);
+  }
+  if (request.action === "approve") {
+    if (
+      !auto?.autoApprove ||
+      policy.approvals.mode !== "automated" ||
+      policy.approvals.requireHumanApproval
+    ) {
+      return deny("PR_AUTO_APPROVE_DISABLED", policyDigest, [
+        "Autonomous PR approval requires github.prAutomation.autoApprove=true under automated approval mode.",
+      ]);
+    }
+    if (!request.verificationPassed) {
+      return deny("VERIFICATION_REQUIRED", policyDigest, [
+        "PR verification must pass before automated approval.",
+      ]);
+    }
+  }
+  if (request.action === "ready" || request.action === "merge") {
+    if (
+      !auto?.autoMerge ||
+      policy.approvals.mode !== "automated" ||
+      policy.approvals.requireHumanApproval
+    ) {
+      return deny("PR_AUTO_MERGE_DISABLED", policyDigest, [
+        "Autonomous PR merge requires github.prAutomation.autoMerge=true under automated approval mode.",
+      ]);
+    }
+    if (!request.verificationPassed) {
+      return deny("VERIFICATION_REQUIRED", policyDigest, [
+        "PR verification must pass before automated ready/merge.",
+      ]);
+    }
+  }
+
+  return allow("PR_AUTOMATION_ALLOWED", policyDigest);
+}

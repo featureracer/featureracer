@@ -3,6 +3,12 @@ name: Feature Racer Automated Clean-Room Pipeline
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: Pipeline mode (full to build + review Draft PRs, or review to review/fix/merge open PRs)
+        default: full
+      pr-number:
+        description: Optional PR number when mode=review
+        required: false
       capability-title:
         description: Clean-room behavioral capability title
         required: false
@@ -32,7 +38,7 @@ permissions: {}
 
 jobs:
   intake:
-    if: github.run_attempt == '1'
+    if: github.run_attempt == '1' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'review')
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
@@ -115,6 +121,38 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
+    outputs:
+      pr_number: ${{ steps.publish.outputs.pr_number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: publish
+        uses: ./
+        with:
+          phase: publish
+          policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}
+          packet: ${{ needs.engineer.outputs.packet }}
+          public-key: ${{ vars.FEATURERACER_SIGNING_PUBLIC_KEY }}
+          github-token: ${{ github.token }}
+
+  review:
+    needs: [intake, publish]
+    if: >-
+      always() &&
+      github.run_attempt == '1' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.mode == 'review') ||
+      needs.publish.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: featureracer-automated-review
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -122,8 +160,8 @@ jobs:
           persist-credentials: false
       - uses: ./
         with:
-          phase: publish
+          phase: review
           policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}
-          packet: ${{ needs.engineer.outputs.packet }}
-          public-key: ${{ vars.FEATURERACER_SIGNING_PUBLIC_KEY }}
+          pr-number: ${{ inputs.pr-number || needs.publish.outputs.pr_number }}
           github-token: ${{ github.token }}
+          reviewer-token: ${{ secrets.FEATURERACER_REVIEWER_TOKEN }}

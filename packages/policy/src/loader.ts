@@ -30,6 +30,14 @@ export function parsePolicy(raw: unknown): {
       'approvals.requireHumanApproval must be true when approvals.mode is "approval_required"',
     );
   }
+  if (
+    policy.approvals.mode === "approval_required" &&
+    (policy.github.prAutomation?.autoApprove || policy.github.prAutomation?.autoMerge)
+  ) {
+    invariantErrors.push(
+      "github.prAutomation.autoApprove and autoMerge cannot be enabled when approvals.mode is approval_required",
+    );
+  }
   if (policy.approvals.automationPrincipal.includes("*")) {
     invariantErrors.push("approvals.automationPrincipal cannot contain wildcards");
   }

@@ -39,6 +39,7 @@ Each phase job exchanges a digest-bound base64 packet (`<= 196000` bytes) bound 
 2. `sign`: Runs inside protected environment `featureracer-signer` with `FEATURERACER_SIGNING_PRIVATE_KEY` to issue `SignedHandoff` (binding `automationPrincipal` cleanly in `automated` mode regardless of who dispatched the workflow).
 3. `engineer`: Runs with `contents: read` only (zero write permissions, zero signing private keys); verifies `SignedHandoff` with `FEATURERACER_SIGNING_PUBLIC_KEY` and executes coding + test checks in `IsolatedSandbox` (supports shallow checkouts automatically).
 4. `publish`: Re-verifies `SignedHandoff`, `patchDigest`, and `VerificationReceipt`, verifies zero competitor mentions in rendered Markdown, pushes branch `featureracer/<runId>` using `github-token` when live, and opens a Draft PR.
+5. `review` (optional `github.prAutomation`): Reviews open Feature Racer PRs against base branch, auto-rebases and safely resolves barrel re-export conflicts (`src/index.js`/`src/index.ts`), runs `requiredChecks`, audits secrets/competitor leaks, posts review (`APPROVE` with automatic 422 same-actor `COMMENT` fallback, or formal `APPROVE` when a distinct `FEATURERACER_REVIEWER_TOKEN` secret is set), marks ready, and merges (`squash`/`merge`/`rebase`) when `autoMerge` is enabled under `approvals.mode: "automated"`.
 
 ## Hands-Off Secret-Backed Control Plane
 
@@ -46,4 +47,5 @@ To keep tracked source lists and legal metadata completely outside target produc
 
 1. Store the policy JSON as a single-line base64 string (`base64 < featureracer.policy.json | tr -d '\n'`) in repository secret `FEATURERACER_CONTROL_POLICY_JSON` and pass `policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}` in each phase job so GitHub Actions does not tokenize inner JSON fields during secret masking.
 2. Store `FEATURERACER_SIGNING_PUBLIC_KEY` as a repository variable and encode `FEATURERACER_SIGNING_PRIVATE_KEY` as single-line base64 (`base64 < handoff.private.pem | tr -d '\n'`) in protected environment `featureracer-signer`. Both `policy-json` and `signing-key` transparently accept raw or base64-encoded inputs.
-3. Optionally configure `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` (and matching `OPENAI_MODEL`/`OPENAI_BASE_URL` or `ANTHROPIC_MODEL`/`ANTHROPIC_BASE_URL`) when setting `features.paidModelCalls: true` with an explicit `agents.maxBudgetUsd` cap.
+3. Optionally configure `FEATURERACER_REVIEWER_TOKEN` (fine-grained PAT or GitHub App token of a distinct reviewer account) so `review` emits formal green `APPROVE` review badges instead of falling back to `COMMENT` on GitHub's self-approval rule for `GITHUB_TOKEN`.
+4. Optionally configure `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` (and matching `OPENAI_MODEL`/`OPENAI_BASE_URL` or `ANTHROPIC_MODEL`/`ANTHROPIC_BASE_URL`) when setting `features.paidModelCalls: true` with an explicit `agents.maxBudgetUsd` cap.

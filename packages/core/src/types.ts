@@ -35,6 +35,15 @@ export type FeatureFlags = {
   externalCliAgents: boolean;
 };
 
+export type PrAutomationPolicy = {
+  autoReview: boolean;
+  autoFix: boolean;
+  autoApprove: boolean;
+  autoMerge: boolean;
+  mergeMethod: "squash" | "merge" | "rebase";
+  maxFixAttempts: number;
+};
+
 export type FeatureRacerPolicy = {
   schemaVersion: "1.0.0";
   features: FeatureFlags;
@@ -71,6 +80,7 @@ export type FeatureRacerPolicy = {
     draftPrOnly: boolean;
     botMention: string;
     maxCommentBytes: number;
+    prAutomation?: PrAutomationPolicy;
   };
 };
 

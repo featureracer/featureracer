@@ -245,6 +245,25 @@
           "type": "integer",
           "minimum": 256,
           "maximum": 65536
+        },
+        "prAutomation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "autoReview": { "type": "boolean" },
+            "autoFix": { "type": "boolean" },
+            "autoApprove": { "type": "boolean" },
+            "autoMerge": { "type": "boolean" },
+            "mergeMethod": {
+              "type": "string",
+              "enum": ["squash", "merge", "rebase"]
+            },
+            "maxFixAttempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 5
+            }
+          }
         }
       }
     }

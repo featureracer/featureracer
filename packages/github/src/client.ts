@@ -1,5 +1,5 @@
 import { type FeatureRacerPolicy, sanitizeForDisplay } from "@featureracer/core";
-import { evaluatePublish } from "@featureracer/policy";
+import { evaluatePrAutomation, evaluatePublish } from "@featureracer/policy";
 
 export type PostCommentRequest = {
   repository: string;
@@ -16,22 +16,118 @@ export type CreateDraftPrRequest = {
   draft: boolean;
 };
 
+export type PullRequestSummary = {
+  number: number;
+  nodeId: string;
+  title: string;
+  body: string;
+  headRef: string;
+  headSha: string;
+  baseRef: string;
+  isDraft: boolean;
+  authorLogin: string;
+  url: string;
+  mergeable?: boolean | null;
+};
+
+export type SubmitReviewRequest = {
+  repository: string;
+  prNumber: number;
+  event: "APPROVE" | "COMMENT" | "REQUEST_CHANGES";
+  body: string;
+  commitId?: string;
+};
+
+export type SubmitReviewResult = {
+  dryRun: boolean;
+  id: number;
+  url: string;
+  event: "APPROVE" | "COMMENT" | "REQUEST_CHANGES";
+  approved: boolean;
+  selfApprovalRestricted: boolean;
+};
+
+export type MarkReadyRequest = {
+  repository: string;
+  prNumber: number;
+  nodeId: string;
+};
+
+export type MergePullRequestRequest = {
+  repository: string;
+  prNumber: number;
+  sha: string;
+  headRef: string;
+  mergeMethod: "squash" | "merge" | "rebase";
+  deleteBranch?: boolean;
+};
+
+export type MergePullRequestResult = {
+  dryRun: boolean;
+  merged: boolean;
+  sha: string;
+  branchDeleted: boolean;
+};
+
 export type GitHubTransport = {
   readonly mode: "dry_run" | "live";
   postComment(req: PostCommentRequest): Promise<{ dryRun: boolean; id: number; url: string }>;
   createDraftPullRequest(
     req: CreateDraftPrRequest,
   ): Promise<{ dryRun: boolean; number: number; url: string }>;
+  listOpenPullRequests(repository: string): Promise<PullRequestSummary[]>;
+  getPullRequest(repository: string, prNumber: number): Promise<PullRequestSummary>;
+  submitPullRequestReview(req: SubmitReviewRequest): Promise<SubmitReviewResult>;
+  markPullRequestReady(req: MarkReadyRequest): Promise<{ dryRun: boolean; isDraft: boolean }>;
+  mergePullRequest(req: MergePullRequestRequest): Promise<MergePullRequestResult>;
 };
+
+type RestPrJson = {
+  number: number;
+  node_id?: string;
+  title?: string;
+  body?: string | null;
+  head?: { ref?: string; sha?: string };
+  base?: { ref?: string };
+  draft?: boolean;
+  user?: { login?: string };
+  html_url?: string;
+  mergeable?: boolean | null;
+};
+
+function mapRestPr(raw: RestPrJson): PullRequestSummary {
+  return {
+    number: raw.number,
+    nodeId: raw.node_id ?? `PR_${raw.number}`,
+    title: raw.title ?? "",
+    body: raw.body ?? "",
+    headRef: raw.head?.ref ?? "",
+    headSha: raw.head?.sha ?? "",
+    baseRef: raw.base?.ref ?? "main",
+    isDraft: Boolean(raw.draft),
+    authorLogin: raw.user?.login ?? "",
+    url: raw.html_url ?? "",
+    mergeable: raw.mergeable ?? null,
+  };
+}
 
 export class DryRunGitHubTransport implements GitHubTransport {
   readonly mode = "dry_run" as const;
   readonly comments: Array<PostCommentRequest & { id: number }> = [];
   readonly pullRequests: Array<CreateDraftPrRequest & { number: number }> = [];
+  readonly reviews: Array<SubmitReviewRequest & { id: number; approved: boolean }> = [];
+  readonly readyPrs: number[] = [];
+  readonly mergedPrs: Array<MergePullRequestRequest> = [];
   private readonly policy: FeatureRacerPolicy;
+  private seededOpenPrs: PullRequestSummary[];
 
-  constructor(policy: FeatureRacerPolicy) {
+  constructor(policy: FeatureRacerPolicy, seededOpenPrs: PullRequestSummary[] = []) {
     this.policy = policy;
+    this.seededOpenPrs = seededOpenPrs.map((pr) => ({ ...pr }));
+  }
+
+  setSeededOpenPullRequests(prs: PullRequestSummary[]): void {
+    this.seededOpenPrs = prs.map((pr) => ({ ...pr }));
   }
 
   async postComment(
@@ -67,10 +163,102 @@ export class DryRunGitHubTransport implements GitHubTransport {
     }
     const number = this.pullRequests.length + 100;
     this.pullRequests.push({ ...req, number });
+    this.seededOpenPrs.push({
+      number,
+      nodeId: `PR_dry_${number}`,
+      title: req.title,
+      body: req.body,
+      headRef: req.head,
+      headSha: "0".repeat(40),
+      baseRef: req.base,
+      isDraft: req.draft,
+      authorLogin: "dry-run-bot",
+      url: `https://github.com/${req.repository}/pull/${number}`,
+      mergeable: true,
+    });
     return {
       dryRun: true,
       number,
       url: `https://github.com/${req.repository}/pull/${number}`,
+    };
+  }
+
+  async listOpenPullRequests(repository: string): Promise<PullRequestSummary[]> {
+    if (!this.policy.github.allowedRepos.includes(repository)) {
+      throw new Error(`Repository "${repository}" is not in github.allowedRepos.`);
+    }
+    return this.seededOpenPrs.map((pr) => ({ ...pr }));
+  }
+
+  async getPullRequest(repository: string, prNumber: number): Promise<PullRequestSummary> {
+    if (!this.policy.github.allowedRepos.includes(repository)) {
+      throw new Error(`Repository "${repository}" is not in github.allowedRepos.`);
+    }
+    const found = this.seededOpenPrs.find((pr) => pr.number === prNumber);
+    if (!found) {
+      throw new Error(`Dry-run pull request #${prNumber} not found.`);
+    }
+    return { ...found };
+  }
+
+  async submitPullRequestReview(req: SubmitReviewRequest): Promise<SubmitReviewResult> {
+    const decision = evaluatePrAutomation(this.policy, {
+      mode: "dry_run",
+      repository: req.repository,
+      action: req.event === "APPROVE" ? "approve" : "review",
+      verificationPassed: req.event !== "REQUEST_CHANGES",
+    });
+    if (!decision.allowed) {
+      throw new Error(`Dry-run review denied (${decision.code}): ${decision.reasons.join("; ")}`);
+    }
+    const id = this.reviews.length + 1;
+    const approved = req.event === "APPROVE";
+    this.reviews.push({ ...req, id, approved });
+    return {
+      dryRun: true,
+      id,
+      url: `https://github.com/${req.repository}/pull/${req.prNumber}#pullrequestreview-dryrun-${id}`,
+      event: req.event,
+      approved,
+      selfApprovalRestricted: false,
+    };
+  }
+
+  async markPullRequestReady(
+    req: MarkReadyRequest,
+  ): Promise<{ dryRun: boolean; isDraft: boolean }> {
+    const decision = evaluatePrAutomation(this.policy, {
+      mode: "dry_run",
+      repository: req.repository,
+      action: "ready",
+      verificationPassed: true,
+    });
+    if (!decision.allowed) {
+      throw new Error(`Dry-run ready denied (${decision.code}): ${decision.reasons.join("; ")}`);
+    }
+    this.readyPrs.push(req.prNumber);
+    const pr = this.seededOpenPrs.find((item) => item.number === req.prNumber);
+    if (pr) pr.isDraft = false;
+    return { dryRun: true, isDraft: false };
+  }
+
+  async mergePullRequest(req: MergePullRequestRequest): Promise<MergePullRequestResult> {
+    const decision = evaluatePrAutomation(this.policy, {
+      mode: "dry_run",
+      repository: req.repository,
+      action: "merge",
+      verificationPassed: true,
+    });
+    if (!decision.allowed) {
+      throw new Error(`Dry-run merge denied (${decision.code}): ${decision.reasons.join("; ")}`);
+    }
+    this.mergedPrs.push({ ...req });
+    this.seededOpenPrs = this.seededOpenPrs.filter((item) => item.number !== req.prNumber);
+    return {
+      dryRun: true,
+      merged: true,
+      sha: req.sha,
+      branchDeleted: req.deleteBranch !== false,
     };
   }
 }
@@ -79,19 +267,31 @@ export class RestGitHubTransport implements GitHubTransport {
   readonly mode = "live" as const;
   private readonly policy: FeatureRacerPolicy;
   private readonly token: string;
+  private readonly reviewerToken?: string;
   private readonly apiBaseUrl: string;
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: {
     policy: FeatureRacerPolicy;
     token: string;
+    reviewerToken?: string;
     apiBaseUrl?: string;
     fetchImpl?: typeof fetch;
   }) {
     this.policy = options.policy;
     this.token = options.token;
+    this.reviewerToken = options.reviewerToken || undefined;
     this.apiBaseUrl = (options.apiBaseUrl ?? "https://api.github.com").replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  private assertRepoAllowed(repository: string): void {
+    if (!this.token) {
+      throw new Error("Missing GitHub token for REST transport.");
+    }
+    if (!this.policy.github.allowedRepos.includes(repository)) {
+      throw new Error(`Repository "${repository}" is not in github.allowedRepos.`);
+    }
   }
 
   private assertLiveAuthorized(repository: string, draft = true): void {
@@ -110,6 +310,37 @@ export class RestGitHubTransport implements GitHubTransport {
     }
   }
 
+  private assertPrAutomationAuthorized(
+    repository: string,
+    action: "review" | "fix" | "approve" | "ready" | "merge",
+    verificationPassed?: boolean,
+  ): void {
+    if (!this.token) {
+      throw new Error("Missing GitHub token for live PR automation.");
+    }
+    const decision = evaluatePrAutomation(this.policy, {
+      mode: "live",
+      repository,
+      action,
+      verificationPassed,
+    });
+    if (!decision.allowed) {
+      throw new Error(
+        `Live PR automation denied (${decision.code}): ${decision.reasons.join("; ")}`,
+      );
+    }
+  }
+
+  private buildHeaders(bearerToken = this.token): Record<string, string> {
+    return {
+      accept: "application/vnd.github+json",
+      authorization: `Bearer ${bearerToken}`,
+      "content-type": "application/json",
+      "user-agent": "featureracer-bot/0.3",
+      "x-github-api-version": "2022-11-28",
+    };
+  }
+
   async postComment(
     req: PostCommentRequest,
   ): Promise<{ dryRun: boolean; id: number; url: string }> {
@@ -119,13 +350,7 @@ export class RestGitHubTransport implements GitHubTransport {
       `${this.apiBaseUrl}/repos/${req.repository}/issues/${req.issueNumber}/comments`,
       {
         method: "POST",
-        headers: {
-          accept: "application/vnd.github+json",
-          authorization: `Bearer ${this.token}`,
-          "content-type": "application/json",
-          "user-agent": "featureracer-bot/0.1",
-          "x-github-api-version": "2022-11-28",
-        },
+        headers: this.buildHeaders(),
         body: JSON.stringify({ body }),
         signal: AbortSignal.timeout(15000),
       },
@@ -145,13 +370,7 @@ export class RestGitHubTransport implements GitHubTransport {
     const body = sanitizeForDisplay(req.body).slice(0, this.policy.github.maxCommentBytes);
     const response = await this.fetchImpl(`${this.apiBaseUrl}/repos/${req.repository}/pulls`, {
       method: "POST",
-      headers: {
-        accept: "application/vnd.github+json",
-        authorization: `Bearer ${this.token}`,
-        "content-type": "application/json",
-        "user-agent": "featureracer-bot/0.1",
-        "x-github-api-version": "2022-11-28",
-      },
+      headers: this.buildHeaders(),
       body: JSON.stringify({
         title: sanitizeForDisplay(req.title).slice(0, 240),
         head: req.head,
@@ -167,5 +386,189 @@ export class RestGitHubTransport implements GitHubTransport {
     }
     const json = (await response.json()) as { number: number; html_url: string };
     return { dryRun: false, number: json.number, url: json.html_url };
+  }
+
+  async listOpenPullRequests(repository: string): Promise<PullRequestSummary[]> {
+    this.assertRepoAllowed(repository);
+    const response = await this.fetchImpl(
+      `${this.apiBaseUrl}/repos/${repository}/pulls?state=open&per_page=30&direction=asc`,
+      {
+        method: "GET",
+        headers: this.buildHeaders(),
+        signal: AbortSignal.timeout(15000),
+      },
+    );
+    if (!response.ok) {
+      const errBody = sanitizeForDisplay(await response.text());
+      throw new Error(`GitHub list PRs failed (${response.status}): ${errBody.slice(0, 200)}`);
+    }
+    const list = (await response.json()) as RestPrJson[];
+    return list.map(mapRestPr);
+  }
+
+  async getPullRequest(repository: string, prNumber: number): Promise<PullRequestSummary> {
+    this.assertRepoAllowed(repository);
+    const response = await this.fetchImpl(
+      `${this.apiBaseUrl}/repos/${repository}/pulls/${prNumber}`,
+      {
+        method: "GET",
+        headers: this.buildHeaders(),
+        signal: AbortSignal.timeout(15000),
+      },
+    );
+    if (!response.ok) {
+      const errBody = sanitizeForDisplay(await response.text());
+      throw new Error(
+        `GitHub get PR #${prNumber} failed (${response.status}): ${errBody.slice(0, 200)}`,
+      );
+    }
+    return mapRestPr((await response.json()) as RestPrJson);
+  }
+
+  async submitPullRequestReview(req: SubmitReviewRequest): Promise<SubmitReviewResult> {
+    this.assertPrAutomationAuthorized(
+      req.repository,
+      req.event === "APPROVE" ? "approve" : "review",
+      req.event === "REQUEST_CHANGES" ? false : true,
+    );
+    const bearer = this.reviewerToken ?? this.token;
+    const body = sanitizeForDisplay(req.body).slice(0, this.policy.github.maxCommentBytes);
+
+    const postReview = async (
+      event: SubmitReviewRequest["event"],
+      reviewBody: string,
+    ): Promise<Response> =>
+      this.fetchImpl(`${this.apiBaseUrl}/repos/${req.repository}/pulls/${req.prNumber}/reviews`, {
+        method: "POST",
+        headers: this.buildHeaders(bearer),
+        body: JSON.stringify({
+          event,
+          body: reviewBody,
+          ...(req.commitId ? { commit_id: req.commitId } : {}),
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+
+    const first = await postReview(req.event, body);
+    if (first.ok) {
+      const json = (await first.json()) as { id: number; html_url: string };
+      return {
+        dryRun: false,
+        id: json.id,
+        url: json.html_url,
+        event: req.event,
+        approved: req.event === "APPROVE",
+        selfApprovalRestricted: false,
+      };
+    }
+
+    const errText = sanitizeForDisplay(await first.text());
+    if (
+      first.status === 422 &&
+      (req.event === "APPROVE" || req.event === "REQUEST_CHANGES") &&
+      /(?:approve|request changes).*your own|your own pull request/i.test(errText)
+    ) {
+      const fallbackNote =
+        req.event === "APPROVE"
+          ? "\n\n_Note: GitHub prevented formal APPROVE because the active token matches the pull request author; automated verification checks passed under standing policy._"
+          : "\n\n_Note: GitHub prevented REQUEST_CHANGES because the active token matches the pull request author; manual remediation is requested._";
+      const fallbackBody = `${body.slice(0, this.policy.github.maxCommentBytes - fallbackNote.length)}${fallbackNote}`;
+      const retry = await postReview("COMMENT", fallbackBody);
+      if (!retry.ok) {
+        const retryErr = sanitizeForDisplay(await retry.text());
+        throw new Error(
+          `GitHub PR review fallback COMMENT failed (${retry.status}): ${retryErr.slice(0, 200)}`,
+        );
+      }
+      const json = (await retry.json()) as { id: number; html_url: string };
+      return {
+        dryRun: false,
+        id: json.id,
+        url: json.html_url,
+        event: "COMMENT",
+        approved: false,
+        selfApprovalRestricted: true,
+      };
+    }
+
+    throw new Error(`GitHub PR review failed (${first.status}): ${errText.slice(0, 200)}`);
+  }
+
+  async markPullRequestReady(
+    req: MarkReadyRequest,
+  ): Promise<{ dryRun: boolean; isDraft: boolean }> {
+    this.assertPrAutomationAuthorized(req.repository, "ready", true);
+    const response = await this.fetchImpl(`${this.apiBaseUrl}/graphql`, {
+      method: "POST",
+      headers: this.buildHeaders(),
+      body: JSON.stringify({
+        query:
+          "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { number isDraft } } }",
+        variables: { id: req.nodeId },
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) {
+      const errText = sanitizeForDisplay(await response.text());
+      throw new Error(`GitHub mark ready failed (${response.status}): ${errText.slice(0, 200)}`);
+    }
+    const json = (await response.json()) as {
+      data?: { markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean } } };
+      errors?: Array<{ message?: string }>;
+    };
+    if (json.errors && json.errors.length > 0) {
+      throw new Error(
+        `GitHub mark ready GraphQL error: ${json.errors.map((e) => e.message).join("; ")}`,
+      );
+    }
+    return {
+      dryRun: false,
+      isDraft: Boolean(json.data?.markPullRequestReadyForReview?.pullRequest?.isDraft ?? false),
+    };
+  }
+
+  async mergePullRequest(req: MergePullRequestRequest): Promise<MergePullRequestResult> {
+    this.assertPrAutomationAuthorized(req.repository, "merge", true);
+    const response = await this.fetchImpl(
+      `${this.apiBaseUrl}/repos/${req.repository}/pulls/${req.prNumber}/merge`,
+      {
+        method: "PUT",
+        headers: this.buildHeaders(),
+        body: JSON.stringify({
+          sha: req.sha,
+          merge_method: req.mergeMethod,
+        }),
+        signal: AbortSignal.timeout(15000),
+      },
+    );
+    if (!response.ok) {
+      const errText = sanitizeForDisplay(await response.text());
+      throw new Error(
+        `GitHub PR #${req.prNumber} merge failed (${response.status}): ${errText.slice(0, 200)}`,
+      );
+    }
+    const json = (await response.json()) as { merged?: boolean; sha?: string };
+    const merged = Boolean(json.merged);
+
+    let branchDeleted = false;
+    if (merged && req.deleteBranch !== false && req.headRef) {
+      const encodedRef = encodeURIComponent(req.headRef).replace(/%2F/g, "/");
+      const delRes = await this.fetchImpl(
+        `${this.apiBaseUrl}/repos/${req.repository}/git/refs/heads/${encodedRef}`,
+        {
+          method: "DELETE",
+          headers: this.buildHeaders(),
+          signal: AbortSignal.timeout(15000),
+        },
+      );
+      branchDeleted = delRes.ok || delRes.status === 404 || delRes.status === 422;
+    }
+
+    return {
+      dryRun: false,
+      merged,
+      sha: json.sha ?? req.sha,
+      branchDeleted,
+    };
   }
 }

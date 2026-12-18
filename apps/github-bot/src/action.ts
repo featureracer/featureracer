@@ -10,6 +10,7 @@ import {
   DryRunGitHubTransport,
   fetchPublicReleaseSignals,
   RestGitHubTransport,
+  reviewOpenPullRequests,
   runEngineerAndVerifyPhase,
   runIntakePhase,
   runPublishPhase,
@@ -223,7 +224,44 @@ async function runAction(): Promise<void> {
       targetRepoPath: optionalInput("target-repo") || process.cwd(),
       githubToken: token,
     });
-    appendFileSync(outputPath, `pr_url=${pr.url}\n`);
+    appendFileSync(outputPath, `pr_url=${pr.url}\npr_number=${pr.number}\n`);
+    return;
+  }
+
+  if (phase === "review") {
+    const token = optionalInput("github-token");
+    const reviewerToken = optionalInput("reviewer-token");
+    const transport =
+      policy.features.productionRepoWrites && token
+        ? new RestGitHubTransport({ policy, token, reviewerToken })
+        : new DryRunGitHubTransport(policy);
+
+    const rawPrNumber = optionalInput("pr-number")?.trim();
+    const prNumber = rawPrNumber ? Number.parseInt(rawPrNumber, 10) : undefined;
+    if (rawPrNumber && (!Number.isInteger(prNumber) || (prNumber ?? 0) < 1)) {
+      throw new Error(`Invalid pr-number "${rawPrNumber}".`);
+    }
+
+    const branchPrefixInput = optionalInput("branch-prefix");
+    const branchPrefix =
+      branchPrefixInput !== undefined ? branchPrefixInput.trim() : "featureracer/";
+
+    const outcomes = await reviewOpenPullRequests({
+      repository: ctx.repository,
+      policy,
+      transport,
+      targetRepoPath: optionalInput("target-repo") || process.cwd(),
+      prNumber,
+      branchPrefix,
+      githubToken: token,
+    });
+    appendFileSync(outputPath, `review_summary=${JSON.stringify(outcomes)}\n`);
+    const failed = outcomes.filter((o) => !o.passed);
+    if (failed.length > 0) {
+      throw new Error(
+        `Automated PR review failed on PR(s): ${failed.map((f) => `#${f.prNumber}`).join(", ")}`,
+      );
+    }
     return;
   }
 

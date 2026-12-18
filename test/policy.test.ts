@@ -8,6 +8,7 @@ import {
   evaluateApproval,
   evaluateIntelligenceIntake,
   evaluatePatch,
+  evaluatePrAutomation,
   evaluatePublish,
   evaluateSpecDraft,
   loadPolicyFromFile,
@@ -331,4 +332,65 @@ test("license governance resolves always_clean_room vs license_aware and enforce
     },
   });
   assert.equal(withNotice.allowed, true);
+});
+
+test("prAutomation policy invariants and evaluatePrAutomation enforce fail-closed gates", () => {
+  const disallowed = structuredClone(DEFAULT_POLICY);
+  disallowed.approvals.mode = "approval_required";
+  disallowed.approvals.requireHumanApproval = true;
+  disallowed.github.prAutomation = {
+    autoReview: true,
+    autoFix: false,
+    autoApprove: true,
+    autoMerge: true,
+    mergeMethod: "squash",
+    maxFixAttempts: 2,
+  };
+  assert.throws(() => parsePolicy(disallowed), /autoApprove and autoMerge cannot be enabled/);
+
+  const enabled = structuredClone(DEFAULT_POLICY);
+  enabled.features.productionRepoWrites = true;
+  enabled.github.prAutomation = {
+    autoReview: true,
+    autoFix: true,
+    autoApprove: true,
+    autoMerge: true,
+    mergeMethod: "squash",
+    maxFixAttempts: 2,
+  };
+  const { policy } = parsePolicy(enabled);
+  assert.equal(
+    evaluatePrAutomation(DEFAULT_POLICY, {
+      mode: "live",
+      repository: "featureracer/sandbox-demo",
+      action: "review",
+    }).code,
+    "PRODUCTION_WRITES_DISABLED",
+  );
+  assert.equal(
+    evaluatePrAutomation(DEFAULT_POLICY, {
+      mode: "dry_run",
+      repository: "featureracer/sandbox-demo",
+      action: "fix",
+    }).code,
+    "PR_AUTO_FIX_DISABLED",
+  );
+  assert.equal(
+    evaluatePrAutomation(policy, {
+      mode: "live",
+      repository: "featureracer/sandbox-demo",
+      action: "approve",
+      verificationPassed: false,
+    }).code,
+    "VERIFICATION_REQUIRED",
+  );
+  assert.equal(
+    evaluatePrAutomation(policy, {
+      mode: "live",
+      repository: "featureracer/sandbox-demo",
+      action: "merge",
+      verificationPassed: true,
+    }).allowed,
+    true,
+  );
 });

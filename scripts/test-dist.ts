@@ -231,6 +231,15 @@ try {
     "INPUT_TARGET-REPO": shallowTargetRepo,
   });
   assert.equal(publishDispatch.pr_url, "https://github.com/featureracer/action-smoke/pull/100");
+  assert.equal(publishDispatch.pr_number, "100");
+
+  // Exercise phase=review in dry-run mode (empty open PR list exits cleanly with JSON summary)
+  const reviewDispatch = runActionPhase(process.cwd(), {
+    ...dispatchEnv,
+    INPUT_PHASE: "review",
+    "INPUT_TARGET-REPO": shallowTargetRepo,
+  });
+  assert.equal(reviewDispatch.review_summary, "[]");
 
   // Re-run attempt guard must fail closed
   const rerunRes = spawnSync(process.execPath, [join(process.cwd(), "dist/action/index.js")], {

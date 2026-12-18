@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,11 +11,14 @@ import {
   DeliveryDeduplicator,
   DryRunGitHubTransport,
   fetchPublicReleaseSignals,
+  type GitHubTransport,
   type IssueCommentEvent,
   parseBotCommand,
   publishBranchFromPatch,
   RestGitHubTransport,
   renderDraftPrBody,
+  resolveBarrelExportConflict,
+  reviewAndFixPullRequest,
   runEngineerAndVerifyPhase,
   runIntakePhase,
   runPublishPhase,
@@ -622,4 +625,289 @@ test("hands-off action helpers enforce patchDigest, bind automationPrincipal, pu
   assert.equal(monitored.discoveredTags["ref-sample-bot"], "v1.4.0");
   const sigText = JSON.stringify(monitored.signals[0]);
   assert.equal(/samplebot|leakedCode|https?:\/\/|#42|@alice/i.test(sigText), false);
+});
+
+test("autonomous PR review resolves barrel conflicts, runs tests, falls back cleanly on self-approval 422, and blocks unsafe PRs", async () => {
+  // 1. resolveBarrelExportConflict cleanly merges re-exports and fails closed on arbitrary code
+  const mergedBarrel = resolveBarrelExportConflict(
+    [
+      'export { normalizeHeaders } from "./headers.js";',
+      "<<<<<<< HEAD",
+      'export { createToolApproval } from "./tool-approval.js";',
+      "=======",
+      'export { buildRateLimitHeaders } from "./rate-limit.js";',
+      ">>>>>>> feat/rate-limit",
+      "",
+    ].join("\n"),
+  );
+  assert.equal(
+    mergedBarrel,
+    [
+      'export { normalizeHeaders } from "./headers.js";',
+      'export { createToolApproval } from "./tool-approval.js";',
+      'export { buildRateLimitHeaders } from "./rate-limit.js";',
+      "",
+    ].join("\n"),
+  );
+  assert.equal(
+    resolveBarrelExportConflict(
+      [
+        "<<<<<<< HEAD",
+        "export const a = 1;",
+        "=======",
+        'export { b } from "./b.js";',
+        ">>>>>>> branch",
+      ].join("\n"),
+    ),
+    null,
+  );
+
+  // 2. End-to-end rebase + conflict resolution + verification + push + review + merge against local bare git remote
+  const policy = structuredClone(DEFAULT_POLICY);
+  policy.features.productionRepoWrites = true;
+  policy.github.allowedRepos = ["littlehelperbot/littlehelperbot"];
+  policy.github.prAutomation = {
+    autoReview: true,
+    autoFix: true,
+    autoApprove: true,
+    autoMerge: true,
+    mergeMethod: "squash",
+    maxFixAttempts: 2,
+  };
+  policy.verification.requiredChecks = [["node", "--test"]];
+
+  const workRoot = mkdtempSync(join(tmpdir(), "featureracer-pr-review-"));
+  const bareRemote = join(workRoot, "remote.git");
+  const seedRepo = join(workRoot, "seed");
+  const prClone = join(workRoot, "pr-clone");
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Test Dev",
+    GIT_AUTHOR_EMAIL: "dev@example.com",
+    GIT_COMMITTER_NAME: "Test Dev",
+    GIT_COMMITTER_EMAIL: "dev@example.com",
+  };
+
+  try {
+    mkdirSync(bareRemote, { recursive: true });
+    execFileSync("git", ["init", "--bare", bareRemote], { env: gitEnv });
+    execFileSync("git", ["clone", bareRemote, seedRepo], { env: gitEnv });
+    execFileSync("git", ["checkout", "-b", "main"], { cwd: seedRepo, env: gitEnv });
+    mkdirSync(join(seedRepo, "src"), { recursive: true });
+    mkdirSync(join(seedRepo, "test"), { recursive: true });
+    writeFileSync(join(seedRepo, "package.json"), '{"type":"module"}\n', "utf8");
+    writeFileSync(join(seedRepo, "src/index.js"), 'export { alpha } from "./alpha.js";\n', "utf8");
+    writeFileSync(
+      join(seedRepo, "src/alpha.js"),
+      "export function alpha() { return 1; }\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(seedRepo, "test/alpha.test.js"),
+      'import assert from "node:assert/strict";\nimport test from "node:test";\nimport { alpha } from "../src/index.js";\ntest("alpha", () => assert.equal(alpha(), 1));\n',
+      "utf8",
+    );
+    execFileSync("git", ["add", "-A"], { cwd: seedRepo, env: gitEnv });
+    execFileSync("git", ["commit", "-m", "chore: baseline"], { cwd: seedRepo, env: gitEnv });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: seedRepo, env: gitEnv });
+
+    // Feature branch created off initial main
+    const headBranch = "featureracer/race-beta-1";
+    execFileSync("git", ["clone", bareRemote, prClone], { env: gitEnv });
+    execFileSync("git", ["checkout", "-b", headBranch], { cwd: prClone, env: gitEnv });
+    writeFileSync(
+      join(prClone, "src/index.js"),
+      'export { alpha } from "./alpha.js";\nexport { beta } from "./beta.js";\n',
+      "utf8",
+    );
+    writeFileSync(join(prClone, "src/beta.js"), "export function beta() { return 2; }\n", "utf8");
+    writeFileSync(
+      join(prClone, "test/beta.test.js"),
+      'import assert from "node:assert/strict";\nimport test from "node:test";\nimport { beta } from "../src/index.js";\ntest("beta", () => assert.equal(beta(), 2));\n',
+      "utf8",
+    );
+    execFileSync("git", ["add", "-A"], { cwd: prClone, env: gitEnv });
+    execFileSync("git", ["commit", "-m", "feat: add beta module"], { cwd: prClone, env: gitEnv });
+    const originalSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: prClone,
+      encoding: "utf8",
+    }).trim();
+    execFileSync("git", ["push", "-u", "origin", headBranch], { cwd: prClone, env: gitEnv });
+
+    // Advance main with another conflicting src/index.js export (gamma)
+    writeFileSync(
+      join(seedRepo, "src/index.js"),
+      'export { alpha } from "./alpha.js";\nexport { gamma } from "./gamma.js";\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(seedRepo, "src/gamma.js"),
+      "export function gamma() { return 3; }\n",
+      "utf8",
+    );
+    execFileSync("git", ["add", "-A"], { cwd: seedRepo, env: gitEnv });
+    execFileSync("git", ["commit", "-m", "feat: merge gamma"], { cwd: seedRepo, env: gitEnv });
+    execFileSync("git", ["push", "origin", "main"], { cwd: seedRepo, env: gitEnv });
+
+    const mockReviews: string[] = [];
+    const mockReady: number[] = [];
+    const mockMerged: number[] = [];
+    let forceFallback422 = true;
+    const mockTransport: GitHubTransport = {
+      mode: "live",
+      async postComment() {
+        return { dryRun: false, id: 1, url: "https://example.com" };
+      },
+      async createDraftPullRequest() {
+        return { dryRun: false, number: 50, url: "https://example.com/pull/50" };
+      },
+      async listOpenPullRequests() {
+        return [];
+      },
+      async getPullRequest(_repo, num) {
+        return {
+          number: num,
+          nodeId: `PR_${num}`,
+          title: "feat: add beta module",
+          body: "Clean-room module",
+          headRef: headBranch,
+          headSha: originalSha,
+          baseRef: "main",
+          isDraft: true,
+          authorLogin: "app/github-actions",
+          url: `https://github.com/littlehelperbot/littlehelperbot/pull/${num}`,
+        };
+      },
+      async submitPullRequestReview(req) {
+        mockReviews.push(`${req.event}:${forceFallback422}`);
+        if (forceFallback422 && req.event === "APPROVE") {
+          return {
+            dryRun: false,
+            id: 10,
+            url: "https://example.com/review/10",
+            event: "COMMENT",
+            approved: false,
+            selfApprovalRestricted: true,
+          };
+        }
+        return {
+          dryRun: false,
+          id: 11,
+          url: "https://example.com/review/11",
+          event: req.event,
+          approved: req.event === "APPROVE",
+          selfApprovalRestricted: false,
+        };
+      },
+      async markPullRequestReady(req) {
+        mockReady.push(req.prNumber);
+        return { dryRun: false, isDraft: false };
+      },
+      async mergePullRequest(req) {
+        mockMerged.push(req.prNumber);
+        return { dryRun: false, merged: true, sha: req.sha, branchDeleted: true };
+      },
+    };
+
+    const outcome = await reviewAndFixPullRequest({
+      repository: "littlehelperbot/littlehelperbot",
+      pr: await mockTransport.getPullRequest("littlehelperbot/littlehelperbot", 50),
+      policy,
+      transport: mockTransport,
+      targetRepoPath: seedRepo,
+      remoteUrl: bareRemote,
+    });
+
+    assert.equal(outcome.rebased, true);
+    assert.equal(outcome.autoFixed, true);
+    assert.equal(outcome.passed, true);
+    assert.notEqual(outcome.verifiedSha, originalSha);
+    assert.equal(outcome.selfApprovalRestricted, true);
+    assert.equal(outcome.merged, true);
+    assert.deepEqual(mockReady, [50]);
+    assert.deepEqual(mockMerged, [50]);
+    assert.equal(mockReviews.length, 1);
+
+    // Verify bareRemote now has merged src/index.js with alpha, gamma, AND beta
+    const pushedIndex = execFileSync("git", ["show", `${headBranch}:src/index.js`], {
+      cwd: bareRemote,
+      encoding: "utf8",
+    });
+    assert.match(pushedIndex, /alpha\.js/);
+    assert.match(pushedIndex, /gamma\.js/);
+    assert.match(pushedIndex, /beta\.js/);
+
+    // 3. RestGitHubTransport 422 self-approval fallback test
+    let reviewCalls = 0;
+    const restFallback = new RestGitHubTransport({
+      policy,
+      token: "mock-token",
+      fetchImpl: async () => {
+        reviewCalls += 1;
+        if (reviewCalls === 1) {
+          return new Response(
+            JSON.stringify({ message: "Can not approve your own pull request" }),
+            { status: 422, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ id: 99, html_url: "https://github.com/r/pull/1#review" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const fallbackRes = await restFallback.submitPullRequestReview({
+      repository: "littlehelperbot/littlehelperbot",
+      prNumber: 50,
+      event: "APPROVE",
+      body: "Passed",
+    });
+    assert.equal(reviewCalls, 2);
+    assert.equal(fallbackRes.event, "COMMENT");
+    assert.equal(fallbackRes.selfApprovalRestricted, true);
+
+    // 4. Hard-fail rejection when PR leaks competitor mention or touches .github/workflows
+    forceFallback422 = false;
+    const badPrBranch = "featureracer/race-bad-1";
+    execFileSync("git", ["checkout", "-b", badPrBranch, "main"], { cwd: seedRepo, env: gitEnv });
+    mkdirSync(join(seedRepo, ".github", "workflows"), { recursive: true });
+    writeFileSync(join(seedRepo, ".github", "workflows", "evil.yml"), "name: x\n", "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: seedRepo, env: gitEnv });
+    execFileSync("git", ["commit", "-m", "chore: touch workflow"], { cwd: seedRepo, env: gitEnv });
+    const badSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: seedRepo,
+      encoding: "utf8",
+    }).trim();
+    execFileSync("git", ["push", "-u", "origin", badPrBranch], { cwd: seedRepo, env: gitEnv });
+
+    mockReady.length = 0;
+    mockMerged.length = 0;
+    const badOutcome = await reviewAndFixPullRequest({
+      repository: "littlehelperbot/littlehelperbot",
+      pr: {
+        number: 51,
+        nodeId: "PR_51",
+        title: "feat: Reference API Gateway Alpha workflow",
+        body: "Clean body",
+        headRef: badPrBranch,
+        headSha: badSha,
+        baseRef: "main",
+        isDraft: true,
+        authorLogin: "app/github-actions",
+        url: "https://github.com/littlehelperbot/littlehelperbot/pull/51",
+      },
+      policy,
+      transport: mockTransport,
+      targetRepoPath: seedRepo,
+      remoteUrl: bareRemote,
+    });
+    assert.equal(badOutcome.passed, false);
+    assert.equal(badOutcome.approved, false);
+    assert.equal(badOutcome.merged, false);
+    assert.equal(badOutcome.reviewEvent, "REQUEST_CHANGES");
+    assert.deepEqual(mockReady, []);
+    assert.deepEqual(mockMerged, []);
+  } finally {
+    rmSync(workRoot, { recursive: true, force: true });
+  }
 });
