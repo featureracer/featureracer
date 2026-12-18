@@ -1,0 +1,3 @@
+7694d9fc2188ec4b1c697899f9dc3b7984c99b6c02be25a8fa9e971adda500c6  dist/cli.js
+f9b7a7374fb74fccf6e1f8c1fc1ef3bb5d561fd45b3c85722d7326efcd564f5a  dist/action/index.js
+5009a6f9c1a56824e79c134647c22f942b02bac35c0855d9b619daf7b6e42f6e  dist/bot/server.js
