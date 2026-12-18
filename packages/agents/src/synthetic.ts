@@ -474,11 +474,14 @@ test("createProviderRegistry accepts https and localhost endpoints and rejects i
       }),
     TypeError,
   );
+  const credentialUrl = new URL("https://api.example.com/v1");
+  credentialUrl.username = "demo";
+  credentialUrl.password = "demo";
   assert.throws(
     () =>
       registry.register({
         id: "creds",
-        baseUrl: "https://user:pass@api.example.com/v1",
+        baseUrl: credentialUrl.toString(),
         model: "x",
       }),
     TypeError,
