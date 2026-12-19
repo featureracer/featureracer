@@ -44,7 +44,7 @@ inputs:
     description: Ed25519 private key PEM (sign phase only)
     required: false
   public-key:
-    description: Ed25519 public key PEM (engineer phase)
+    description: Ed25519 public key PEM (intake, engineer, publish, publish-spec, qa-respond phases)
     required: false
   provider:
     description: Coding agent provider (auto, synthetic, openai-compatible, or anthropic)
@@ -92,7 +92,7 @@ inputs:
     description: Public GitHub issue number (issue-intake and qa-respond phases)
     required: false
   spec-issue-body:
-    description: Signed clean-room specification issue body (qa-respond phase)
+    description: Signed clean-room specification issue body (intake and qa-respond phases)
     required: false
   comment-body:
     description: Comment body containing a clean-room question (qa-respond phase)

@@ -15,6 +15,13 @@ export const DEFAULT_TARGET_PROJECT_POLICY: TargetProjectPolicy = {
   autoBootstrapEmptyRepo: true,
 };
 
+export type TargetSurface = {
+  kind: "core" | "server" | "tui" | "mobile" | "web";
+  path: string;
+  language: StackLanguage;
+  ext: string;
+};
+
 export type ResolvedTargetStack = {
   language: StackLanguage;
   resolutionSource:
@@ -31,6 +38,7 @@ export type ResolvedTargetStack = {
   containerized: boolean;
   basicRequirements: string[];
   autoBootstrapEmptyRepo: boolean;
+  surfaces: TargetSurface[];
 };
 
 const EXT_BY_LANGUAGE: Record<StackLanguage, string> = {
@@ -212,6 +220,7 @@ export function resolveTargetStack(input?: {
   const formFactors = inferFormFactors(cfg, basicRequirements, upstreamHints);
   const mobileFramework =
     cfg.mobileFramework ?? (formFactors.includes("mobile") ? "react_native" : undefined);
+  const surfaces = discoverWorkspaceSurfaces(input?.targetRepoPath, language, moduleDir);
 
   return {
     language,
@@ -225,5 +234,186 @@ export function resolveTargetStack(input?: {
     containerized: cfg.containerized,
     basicRequirements: [...basicRequirements],
     autoBootstrapEmptyRepo: cfg.autoBootstrapEmptyRepo,
+    surfaces,
+  };
+}
+
+const SNAKE_CASE_LANGS = new Set<StackLanguage>(["rust", "python", "zig", "go"]);
+const RUST_KEYWORDS_ROUTE = new Set([
+  "as",
+  "async",
+  "await",
+  "break",
+  "const",
+  "continue",
+  "crate",
+  "dyn",
+  "else",
+  "enum",
+  "extern",
+  "false",
+  "fn",
+  "for",
+  "if",
+  "impl",
+  "in",
+  "let",
+  "loop",
+  "match",
+  "mod",
+  "move",
+  "mut",
+  "pub",
+  "ref",
+  "return",
+  "self",
+  "static",
+  "struct",
+  "super",
+  "trait",
+  "true",
+  "type",
+  "unsafe",
+  "use",
+  "where",
+  "while",
+]);
+
+function slugForLanguage(title: string, language: StackLanguage): string {
+  const words = title
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 2)
+    .slice(0, 4);
+  const snakeCase = SNAKE_CASE_LANGS.has(language);
+  const sep = snakeCase ? "_" : "-";
+  let slug = words.join(sep) || (snakeCase ? "release_capability" : "release-capability");
+  if (
+    snakeCase &&
+    (!/^[a-z]/.test(slug) || (language === "rust" && RUST_KEYWORDS_ROUTE.has(slug)))
+  ) {
+    slug = `cap_${slug}`;
+  }
+  return slug;
+}
+
+export function discoverWorkspaceSurfaces(
+  targetRepoPath: string | undefined,
+  primaryLanguage: StackLanguage,
+  primaryModuleDir: string,
+): TargetSurface[] {
+  const surfaces: TargetSurface[] = [
+    {
+      kind: "core",
+      path: primaryModuleDir,
+      language: primaryLanguage,
+      ext: EXT_BY_LANGUAGE[primaryLanguage],
+    },
+  ];
+  if (!targetRepoPath || !existsSync(targetRepoPath)) {
+    return surfaces;
+  }
+
+  const cratesDir = join(targetRepoPath, "crates");
+  if (existsSync(cratesDir)) {
+    for (const entry of readdirSync(cratesDir).sort()) {
+      if (entry.endsWith("-server") && existsSync(join(cratesDir, entry, "src", "main.rs"))) {
+        surfaces.push({
+          kind: "server",
+          path: `crates/${entry}/src`,
+          language: "rust",
+          ext: ".rs",
+        });
+      }
+      if (entry.endsWith("-tui") && existsSync(join(cratesDir, entry, "src", "main.rs"))) {
+        surfaces.push({
+          kind: "tui",
+          path: `crates/${entry}/src`,
+          language: "rust",
+          ext: ".rs",
+        });
+      }
+    }
+  }
+  if (
+    existsSync(join(targetRepoPath, "apps", "mobile", "package.json")) &&
+    existsSync(join(targetRepoPath, "apps", "mobile", "src"))
+  ) {
+    surfaces.push({
+      kind: "mobile",
+      path: "apps/mobile/src",
+      language: "typescript",
+      ext: ".ts",
+    });
+  }
+  if (
+    existsSync(join(targetRepoPath, "apps", "web", "package.json")) &&
+    existsSync(join(targetRepoPath, "apps", "web", "src"))
+  ) {
+    surfaces.push({
+      kind: "web",
+      path: "apps/web/src",
+      language: "typescript",
+      ext: ".ts",
+    });
+  }
+  return surfaces;
+}
+
+const MOBILE_SURFACE_RE =
+  /\b(?:mobile|ios|android|phone|expo|react native|push notification|companion app|touchscreen)\b/i;
+const TUI_SURFACE_RE =
+  /\b(?:tui|terminal|dashboard|keyboard shortcut|status bar|pane|console ui)\b/i;
+const SERVER_SURFACE_RE =
+  /\b(?:endpoint|http|rest api|webhook|route|sse|websocket|status api|healthz|api server|vault|credential|approval)\b/i;
+
+export function routeTargetModuleForSignal(input: {
+  title: string;
+  capabilities: readonly string[];
+  stack: ResolvedTargetStack;
+}): { primaryModule: string; companionFiles: string[]; surface: TargetSurface["kind"] } {
+  const text = [input.title, ...input.capabilities].join("\n");
+  const core = input.stack.surfaces.find((s) => s.kind === "core") ?? {
+    kind: "core" as const,
+    path: input.stack.moduleDir,
+    language: input.stack.language,
+    ext: input.stack.ext,
+  };
+  const mobile = input.stack.surfaces.find((s) => s.kind === "mobile");
+  const tui = input.stack.surfaces.find((s) => s.kind === "tui");
+  const server = input.stack.surfaces.find((s) => s.kind === "server");
+
+  if (mobile && MOBILE_SURFACE_RE.test(text)) {
+    const slug = slugForLanguage(input.title, mobile.language);
+    return {
+      primaryModule: `${mobile.path}/${slug}${mobile.ext}`,
+      companionFiles: ["apps/mobile/src/api.ts", "apps/mobile/test/mobile-e2e.test.ts"],
+      surface: "mobile",
+    };
+  }
+  if (tui && TUI_SURFACE_RE.test(text)) {
+    const slug = slugForLanguage(input.title, core.language);
+    return {
+      primaryModule: `${core.path}/${slug}${core.ext}`,
+      companionFiles: [`${tui.path}/main.rs`],
+      surface: "tui",
+    };
+  }
+  if (server && SERVER_SURFACE_RE.test(text)) {
+    const slug = slugForLanguage(input.title, core.language);
+    return {
+      primaryModule: `${core.path}/${slug}${core.ext}`,
+      companionFiles: [
+        `${server.path}/main.rs`,
+        `${server.path.replace(/\/src$/, "/tests/e2e_server.rs")}`,
+      ],
+      surface: "server",
+    };
+  }
+  const slug = slugForLanguage(input.title, core.language);
+  return {
+    primaryModule: `${core.path}/${slug}${core.ext}`,
+    companionFiles: [],
+    surface: "core",
   };
 }

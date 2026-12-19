@@ -7,6 +7,7 @@ export * from "./monitor.ts";
 export * from "./phases.ts";
 export * from "./pr-review.ts";
 export * from "./render.ts";
+export * from "./spec-normalizer.ts";
 export * from "./transient.ts";
 export * from "./upstream-state.ts";
 export * from "./webhook.ts";

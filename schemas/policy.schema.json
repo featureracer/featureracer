@@ -119,7 +119,8 @@
           "type": "array",
           "maxItems": 100,
           "items": { "type": "string", "minLength": 2, "maxLength": 80 }
-        }
+        },
+        "llmSpecNormalizer": { "type": "boolean" }
       }
     },
     "approvals": {

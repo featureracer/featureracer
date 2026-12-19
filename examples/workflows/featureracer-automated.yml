@@ -12,6 +12,9 @@ on:
       pr-number:
         description: Optional PR number when mode=review
         required: false
+      issue-number:
+        description: Optional open clean-room spec issue number to implement
+        required: false
       capability-title:
         description: Clean-room behavioral capability title
         required: false
@@ -55,12 +58,35 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - id: load_spec_issue
+        if: inputs.issue-number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BODY=$(gh api "repos/${{ github.repository }}/issues/${{ inputs.issue-number }}" --jq .body)
+          DELIM="FR_SPEC_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          {
+            echo "body<<${DELIM}"
+            printf '%s\n' "$BODY"
+            echo "${DELIM}"
+          } >> "$GITHUB_OUTPUT"
       - id: intake
         uses: ./
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          OPENAI_FALLBACK_MODEL: ${{ vars.OPENAI_FALLBACK_MODEL }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_BASE_URL: ${{ vars.ANTHROPIC_BASE_URL }}
+          ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
         with:
           phase: intake
           policy-json: ${{ secrets.FEATURERACER_CONTROL_POLICY_JSON }}
           signal-json: ${{ inputs.signal-json }}
+          spec-issue-body: ${{ steps.load_spec_issue.outputs.body }}
+          issue-number: ${{ inputs.issue-number }}
+          public-key: ${{ vars.FEATURERACER_SIGNING_PUBLIC_KEY }}
           capability-title: ${{ inputs.capability-title }}
           capability-problem: ${{ inputs.capability-problem }}
           capability-items: ${{ inputs.capability-items }}

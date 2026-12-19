@@ -8,11 +8,13 @@ import {
 import {
   type ActionContext,
   buildSignalFromIssue,
+  buildSignalFromSignedSpecIssue,
   classifyIssueReport,
   DryRunGitHubTransport,
   extractSpecFromIssueBody,
   fetchPublicReleaseSignals,
   loadOpaqueUpstreamState,
+  normalizeSignalWithLlm,
   parseBotCommand,
   RestGitHubTransport,
   respondToCleanRoomQuestion,
@@ -154,7 +156,10 @@ async function runAction(): Promise<void> {
     const monitorFlag = optionalInput("monitor");
     const signalJson = optionalInput("signal-json");
     const signalPath = optionalInput("signal-path");
+    const specIssueBody = optionalInput("spec-issue-body");
     const capabilityTitle = optionalInput("capability-title");
+    const targetRepoPath = optionalInput("target-repo") || process.cwd();
+    let nextUpstreamState: string | undefined;
 
     if (monitorFlag === "true") {
       const seenTagsRaw = optionalInput("seen-tags");
@@ -162,7 +167,6 @@ async function runAction(): Promise<void> {
         ? (JSON.parse(seenTagsRaw) as Record<string, string>)
         : undefined;
       const token = optionalInput("github-token");
-      const targetRepoPath = optionalInput("target-repo") || process.cwd();
       const opaqueSeenState = loadOpaqueUpstreamState({
         repository: ctx.repository,
         githubToken: token,
@@ -181,12 +185,24 @@ async function runAction(): Promise<void> {
         appendFileSync(outputPath, "has_signal=false\npacket=\nnext_upstream_state=\n");
         return;
       }
-      const packet = runIntakePhase({ ctx, policy, signals: monitored.signals });
-      appendFileSync(
-        outputPath,
-        `has_signal=true\npacket=${packet}\nnext_upstream_state=${JSON.stringify(monitored.nextOpaqueState)}\n`,
-      );
-      return;
+      signals = monitored.signals;
+      nextUpstreamState = JSON.stringify(monitored.nextOpaqueState);
+    } else if (specIssueBody) {
+      const rawIssueNum = optionalInput("issue-number")?.trim();
+      const issueNumber = rawIssueNum ? Number.parseInt(rawIssueNum, 10) : undefined;
+      const rawPublicKey = optionalInput("public-key");
+      signals = [
+        buildSignalFromSignedSpecIssue({
+          issueBody: specIssueBody,
+          issueNumber:
+            issueNumber && Number.isInteger(issueNumber) && issueNumber > 0
+              ? issueNumber
+              : undefined,
+          publicKeyPem: rawPublicKey ? decodePemOrBase64(rawPublicKey) : undefined,
+          policy,
+          targetRepoPath,
+        }),
+      ];
     } else if (signalJson) {
       signals = toSignalArray(decodeJsonOrBase64(signalJson));
     } else if (signalPath) {
@@ -195,12 +211,36 @@ async function runAction(): Promise<void> {
       signals = [buildSignalFromDispatch(ctx)];
     } else {
       throw new Error(
-        'Intake requires one of: monitor="true", signal-json, signal-path, or capability-title + target-module.',
+        'Intake requires one of: monitor="true", spec-issue-body, signal-json, signal-path, or capability-title + target-module.',
       );
     }
 
+    if (policy.intake.llmSpecNormalizer && policy.features.paidModelCalls) {
+      const normalized: IntelligenceSignal[] = [];
+      for (const sig of signals) {
+        if (sig.sourceLabel === "signed-spec-issue") {
+          normalized.push(sig);
+          continue;
+        }
+        const out = await normalizeSignalWithLlm({
+          signal: sig,
+          policy,
+          targetRepoPath,
+        });
+        normalized.push(out.signal);
+      }
+      signals = normalized;
+    }
+
     const packet = runIntakePhase({ ctx, policy, signals });
-    appendFileSync(outputPath, `has_signal=true\npacket=${packet}\n`);
+    if (nextUpstreamState !== undefined) {
+      appendFileSync(
+        outputPath,
+        `has_signal=true\npacket=${packet}\nnext_upstream_state=${nextUpstreamState}\n`,
+      );
+    } else {
+      appendFileSync(outputPath, `has_signal=true\npacket=${packet}\n`);
+    }
     return;
   }
 

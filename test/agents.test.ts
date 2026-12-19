@@ -972,3 +972,81 @@ test("LLM adapters retry transient 503 responses and fall back to fallbackModel"
     else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
   }
 });
+
+test("LLM adapters recover from truncated JSON via automatic formatRepair retry", async () => {
+  const paidPolicy: FeatureRacerPolicy = structuredClone(DEFAULT_POLICY);
+  paidPolicy.features.paidModelCalls = true;
+  paidPolicy.agents.allowedProviders = ["openai-compatible", "anthropic"];
+  paidPolicy.agents.maxBudgetUsd = 5;
+  const handoff = makeSignedHandoff(paidPolicy);
+
+  const prevOpenAiKey = process.env.OPENAI_API_KEY;
+  const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+  process.env.OPENAI_API_KEY = "sk-test-format-openai";
+  process.env.ANTHROPIC_API_KEY = "sk-ant-test-format";
+
+  const dir = mkdtempSync(join(tmpdir(), "featureracer-agent-format-"));
+  try {
+    const oaiBodies: Array<{ messages?: Array<{ role?: string; content?: string }> }> = [];
+    const oaiAdapter = new OpenAICompatibleAdapter({
+      model: "fmt-model",
+      retryBaseDelayMs: 1,
+      fetchImpl: async (_url, init) => {
+        oaiBodies.push(JSON.parse(String(init?.body ?? "{}")));
+        const content =
+          oaiBodies.length === 1
+            ? '{"summary":"x","files":[{"path":"src/a.js","content":"unterminated'
+            : JSON.stringify({
+                summary: "repaired openai output",
+                files: [{ path: "src/a.js", content: "export const a = 1;\n" }],
+              });
+        return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+          status: 200,
+        });
+      },
+    });
+    const oaiRes = await oaiAdapter.execute({
+      runId: "run-fmt-oai",
+      handoff,
+      workspacePath: dir,
+      policy: paidPolicy,
+      timeoutMs: 15000,
+    });
+    assert.equal(oaiBodies.length, 2);
+    assert.ok(oaiBodies[1]?.messages?.[1]?.content?.includes("formatRepair"));
+    assert.deepEqual(oaiRes.changedFiles, ["src/a.js"]);
+
+    const antBodies: Array<{ messages?: Array<{ role?: string; content?: string }> }> = [];
+    const antAdapter = new AnthropicAdapter({
+      model: "claude-fmt",
+      retryBaseDelayMs: 1,
+      fetchImpl: async (_url, init) => {
+        antBodies.push(JSON.parse(String(init?.body ?? "{}")));
+        const text =
+          antBodies.length === 1
+            ? '{"summary":"x","files":[{"path":"src/b.js","content":"unterminated'
+            : JSON.stringify({
+                summary: "repaired anthropic output",
+                files: [{ path: "src/b.js", content: "export const b = 2;\n" }],
+              });
+        return new Response(JSON.stringify({ content: [{ type: "text", text }] }), { status: 200 });
+      },
+    });
+    const antRes = await antAdapter.execute({
+      runId: "run-fmt-ant",
+      handoff,
+      workspacePath: dir,
+      policy: paidPolicy,
+      timeoutMs: 15000,
+    });
+    assert.equal(antBodies.length, 2);
+    assert.ok(antBodies[1]?.messages?.[0]?.content?.includes("formatRepair"));
+    assert.deepEqual(antRes.changedFiles, ["src/b.js"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    if (prevOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevOpenAiKey;
+    if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+  }
+});

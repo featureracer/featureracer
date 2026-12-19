@@ -9,7 +9,11 @@ import {
   sha256Hex,
   type TrackedProductSource,
 } from "@featureracer/core";
-import { type ResolvedTargetStack, resolveTargetStack } from "@featureracer/policy";
+import {
+  type ResolvedTargetStack,
+  resolveTargetStack,
+  routeTargetModuleForSignal,
+} from "@featureracer/policy";
 import {
   GitHubOperationError,
   isTransientStatus,
@@ -50,48 +54,6 @@ const GENERIC_LABEL_WORDS = new Set([
   "sdk",
   "bot",
 ]);
-
-const RUST_KEYWORDS = new Set([
-  "as",
-  "async",
-  "await",
-  "break",
-  "const",
-  "continue",
-  "crate",
-  "dyn",
-  "else",
-  "enum",
-  "extern",
-  "false",
-  "fn",
-  "for",
-  "if",
-  "impl",
-  "in",
-  "let",
-  "loop",
-  "match",
-  "mod",
-  "move",
-  "mut",
-  "pub",
-  "ref",
-  "return",
-  "self",
-  "static",
-  "struct",
-  "super",
-  "trait",
-  "true",
-  "type",
-  "unsafe",
-  "use",
-  "where",
-  "while",
-]);
-
-const SNAKE_CASE_LANGUAGES = new Set<StackLanguage>(["rust", "python", "zig", "go"]);
 
 export type TargetModuleConfig = {
   language: StackLanguage;
@@ -230,7 +192,7 @@ function stripConventionalPrefix(text: string): string {
   return `${stripped[0]?.toUpperCase() ?? ""}${stripped.slice(1)}`;
 }
 
-function truncateAtWordBoundary(text: string, maxLen: number): string {
+export function truncateAtWordBoundary(text: string, maxLen: number): string {
   const trimmed = text.trim();
   if (trimmed.length <= maxLen) return trimmed;
   const sliced = trimmed.slice(0, maxLen);
@@ -242,7 +204,7 @@ function truncateAtWordBoundary(text: string, maxLen: number): string {
     .trim();
 }
 
-function stripSourceIdentity(
+export function stripSourceIdentity(
   text: string,
   source: TrackedProductSource,
   allSources?: readonly TrackedProductSource[],
@@ -251,6 +213,7 @@ function stripSourceIdentity(
   let cleaned = sanitizeForDisplay(text)
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/^#+\s+/gm, "")
+    .replace(/(?:^|\s)>+\s+/g, " ")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
     .replace(/__([^_]+)__/g, "$1")
@@ -295,7 +258,16 @@ function stripSourceIdentity(
     .replace(/\s*[,;:.]+$/g, "")
     .trim();
 
-  return stripConventionalPrefix(normalized);
+  const withoutPrefix = stripConventionalPrefix(normalized);
+  const withoutDanglingVerb = withoutPrefix
+    .replace(
+      /^(?:(?:is|are|was|were)\s+(?:designed\s+to\s+|built\s+to\s+|used\s+to\s+|able\s+to\s+)?|(?:uses|provides|allows|enables|supports|lets)\s+)(?=[a-z]{3,})/i,
+      "",
+    )
+    .trim();
+  const finalText = withoutDanglingVerb || withoutPrefix;
+  if (!finalText) return "";
+  return `${finalText[0]?.toUpperCase() ?? ""}${finalText.slice(1)}`;
 }
 
 function extractBullets(
@@ -344,23 +316,6 @@ function extractBullets(
   return bullets;
 }
 
-function deriveCleanTargetModule(title: string, moduleConfig: TargetModuleConfig): string {
-  const words = title
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((w) => w.length >= 2)
-    .slice(0, 4);
-  const snakeCase = SNAKE_CASE_LANGUAGES.has(moduleConfig.language);
-  const sep = snakeCase ? "_" : "-";
-  let slug = words.join(sep) || (snakeCase ? "release_capability" : "release-capability");
-  if (snakeCase) {
-    if (!/^[a-z]/.test(slug) || (moduleConfig.language === "rust" && RUST_KEYWORDS.has(slug))) {
-      slug = `cap_${slug}`;
-    }
-  }
-  return `${moduleConfig.moduleDir}/${slug}${moduleConfig.ext}`;
-}
-
 /**
  * Converts public release notes into a sanitized clean-room behavioral IntelligenceSignal
  * with zero code snippets, URLs, versions, or tracked source identifiers.
@@ -374,6 +329,7 @@ export function sanitizeReleaseNotesToBehavioralSignal(input: {
   publishedAt?: string;
   targetRepoPath?: string;
   policy?: FeatureRacerPolicy;
+  preferReleaseTitle?: boolean;
 }): IntelligenceSignal {
   const redactedTerms = input.policy?.intake.redactedTerms;
   const bullets = extractBullets(input.body ?? "", input.source, input.allSources, redactedTerms);
@@ -383,8 +339,14 @@ export function sanitizeReleaseNotesToBehavioralSignal(input: {
     input.allSources,
     redactedTerms,
   );
-  const titleCandidate =
-    bullets[0] && bullets[0].length >= 8
+  const preferH1 =
+    Boolean(input.preferReleaseTitle) &&
+    strippedReleaseName.length >= 6 &&
+    strippedReleaseName.length <= 72 &&
+    !/^(?:release|changelog|v?\d)/i.test(strippedReleaseName);
+  const titleCandidate = preferH1
+    ? strippedReleaseName
+    : bullets[0] && bullets[0].length >= 8
       ? bullets[0]
       : strippedReleaseName.length >= 8
         ? strippedReleaseName
@@ -402,7 +364,16 @@ export function sanitizeReleaseNotesToBehavioralSignal(input: {
     title,
     ...desiredCapabilities,
   ]);
-  const targetModuleHint = deriveCleanTargetModule(title, moduleConfig);
+  const routed = routeTargetModuleForSignal({
+    title,
+    capabilities: desiredCapabilities,
+    stack: moduleConfig.stack,
+  });
+  const targetModuleHint = routed.primaryModule;
+  const constraints =
+    routed.companionFiles.length > 0
+      ? [`Wire into ${routed.companionFiles.join(", ")} with deterministic tests`]
+      : undefined;
 
   const hashSuffix = computeOpaqueReleaseKey(input.source.sourceId, input.tagName).slice(0, 8);
   const rawSlug = title
@@ -426,6 +397,7 @@ export function sanitizeReleaseNotesToBehavioralSignal(input: {
     problemStatement: `Provide an independent runtime implementation for: ${title}.`,
     desiredCapabilities,
     targetModuleHint,
+    ...(constraints ? { constraints } : {}),
   };
 
   const taint = scanCleanRoomTaint(signal);
@@ -565,7 +537,7 @@ function parsePublicDocToNotes(
   };
 
   for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
+    const trimmed = rawLine.trim().replace(/^>+\s*/, "");
     if (!trimmed) {
       flushParagraph();
       continue;
@@ -718,6 +690,7 @@ export async function fetchPublicReleaseSignals(input: {
           body: parsed.body,
           targetRepoPath: input.targetRepoPath,
           policy: input.policy,
+          preferReleaseTitle: true,
         });
         discoveredTags[source.sourceId] = tagName;
 

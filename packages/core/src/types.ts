@@ -79,6 +79,7 @@ export type FeatureRacerPolicy = {
     maxSignalBytes: number;
     trackedSources?: TrackedProductSource[];
     redactedTerms?: string[];
+    llmSpecNormalizer?: boolean;
   };
   approvals: {
     mode: ApprovalMode;

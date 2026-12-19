@@ -91,10 +91,19 @@ export function renderDraftPrBody(input: {
   );
   const passedChecks = input.receipt.checks.filter((c) => c.passed).length;
 
+  const closeRefs = [
+    ...new Set(
+      input.handoff.spec.acceptanceCriteria.flatMap((line) =>
+        [...line.matchAll(/\bCloses\s+#(\d+)\b/gi)].map((m) => `Closes #${m[1]}`),
+      ),
+    ),
+  ];
+
   const body = [
     `## ${input.handoff.spec.title}`,
     "",
     input.handoff.spec.summary,
+    ...(closeRefs.length > 0 ? ["", ...closeRefs] : []),
     "",
     "### Build & Verification Receipt",
     `- **Specification:** \`${input.handoff.spec.specId}\` (\`${input.handoff.specDigest.slice(0, 16)}\`)`,

@@ -32,6 +32,7 @@ Policies are validated against `schemas/policy.schema.json` by `parsePolicy` in 
 - `maxSignalBytes`: Maximum canonical JSON byte size (`1024..262144`).
 - `trackedSources`: Optional array of tracked reference products (`sourceId`, `label`, `repoOrProductUrl`, `licenseClass`, `spdxLicense`, `ingestionMode`, `enabled`, `publicDocsUrls`).
 - `redactedTerms`: Optional array of up to `100` additional terms (`2..80` chars each) scrubbed from upstream release/doc text alongside the built-in third-party vendor/product replacements (`model provider`, `credential vault`, `mail client`, `external workspace`, `messaging channel`, `web browser`, `issue tracker`, `code editor`, `payment provider`, `identity provider`), conventional-commit prefixes, and word-boundary title truncation.
+- `llmSpecNormalizer`: Optional boolean (default `false`). When `true` alongside `features.paidModelCalls: true` and an active provider API key, Zone A runs an LLM rewrite pass (`prompts/spec-synthesizer.md`) to turn noisy upstream doc/changelog snippets into crisp first-party feature titles and behavioral requirements, falling back safely to the deterministic signal on any error or taint.
 
 ### `approvals`
 

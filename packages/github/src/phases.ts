@@ -15,7 +15,11 @@ import {
   type VerificationReceipt,
 } from "@featureracer/core";
 import { sendCleanRoomMessage, verifyHandoff } from "@featureracer/handoff";
-import { computePolicyDigest } from "@featureracer/policy";
+import {
+  computePolicyDigest,
+  resolveTargetStack,
+  routeTargetModuleForSignal,
+} from "@featureracer/policy";
 import { buildProvenanceManifest, ProvenanceLedger } from "@featureracer/provenance";
 import { FeatureRacerPipeline } from "@featureracer/runner";
 import type { GitHubTransport } from "./client.ts";
@@ -367,6 +371,73 @@ export function extractSpecFromIssueBody(issueBody: string): SignedHandoff | nul
   } catch {
     return null;
   }
+}
+
+export function buildSignalFromSignedSpecIssue(input: {
+  issueBody: string;
+  issueNumber?: number;
+  publicKeyPem?: string;
+  policy: FeatureRacerPolicy;
+  targetRepoPath?: string;
+}): IntelligenceSignal {
+  const handoff = extractSpecFromIssueBody(input.issueBody);
+  if (!handoff) {
+    throw new Error("Issue body does not contain a valid signed specification envelope.");
+  }
+  if (input.publicKeyPem) {
+    const check = verifyHandoff({
+      handoff,
+      publicKeyPem: input.publicKeyPem,
+      trustedKeyIds: input.policy.approvals.trustedKeyIds,
+      trackedSources: input.policy.intake.trackedSources,
+      now: handoff.issuedAt,
+    });
+    if (!check.ok) {
+      throw new Error(`Signed spec issue verification failed: ${check.errors.join("; ")}`);
+    }
+  }
+
+  let targetModuleHint = handoff.spec.targetModule;
+  const constraints: string[] = [];
+  if (input.targetRepoPath) {
+    const stack = resolveTargetStack({
+      policy: input.policy,
+      targetRepoPath: input.targetRepoPath,
+      upstreamHints: [handoff.spec.title, ...handoff.spec.behavioralRequirements],
+    });
+    const routed = routeTargetModuleForSignal({
+      title: handoff.spec.title,
+      capabilities: handoff.spec.behavioralRequirements,
+      stack,
+    });
+    if (routed.surface === "mobile") {
+      targetModuleHint = routed.primaryModule;
+    }
+    if (routed.companionFiles.length > 0) {
+      constraints.push(`Wire into ${routed.companionFiles.join(", ")} with deterministic tests`);
+    }
+  }
+  if (input.issueNumber && Number.isInteger(input.issueNumber) && input.issueNumber > 0) {
+    constraints.push(`Closes #${input.issueNumber}`);
+  }
+
+  const baseIntelId = handoff.spec.specId.startsWith("spec-")
+    ? `intel-${handoff.spec.specId.slice("spec-".length)}`
+    : `intel-${handoff.spec.specId}`;
+  const intelId = baseIntelId.slice(0, 63).replace(/-+$/g, "");
+
+  return {
+    schemaVersion: "1.0.0",
+    intelId,
+    sourceKind: "internal_prd",
+    sourceLabel: "signed-spec-issue",
+    collectedAt: new Date().toISOString(),
+    title: handoff.spec.title.slice(0, 140),
+    problemStatement: handoff.spec.summary.slice(0, 2000),
+    desiredCapabilities: handoff.spec.behavioralRequirements.slice(0, 20),
+    targetModuleHint,
+    ...(constraints.length > 0 ? { constraints } : {}),
+  };
 }
 
 const QUESTION_STOPWORDS = new Set([

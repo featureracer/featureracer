@@ -21,7 +21,7 @@ export type WorkspaceContextSummary = {
 
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "coverage", "target"]);
 const CONTEXT_EXCERPT_RE =
-  /^(?:Cargo\.toml|package\.json|apps\/mobile\/package\.json|crates\/[^/]+\/Cargo\.toml|crates\/[^/]+\/src\/(?:lib|main|runtime)\.rs|crates\/[^/]+\/tests\/[^/]+\.rs|src\/(?:lib|main)\.rs|src\/index\.(?:js|ts)|apps\/mobile\/src\/[^/]+\.ts)$/;
+  /^(?:Cargo\.toml|package\.json|apps\/mobile\/package\.json|apps\/mobile\/App\.tsx|crates\/[^/]+\/Cargo\.toml|crates\/[^/]+\/src\/(?:lib|main|runtime)\.rs|crates\/[^/]+\/tests\/[^/]+\.rs|src\/(?:lib|main)\.rs|src\/index\.(?:js|ts)|apps\/mobile\/src\/[^/]+\.ts|apps\/mobile\/test\/[^/]+\.ts)$/;
 const MAX_EXCERPT_FILES = 12;
 const MAX_EXCERPT_FILE_BYTES = 6144;
 const MAX_TOTAL_EXCERPT_BYTES = 32 * 1024;
@@ -218,19 +218,13 @@ export class OpenAICompatibleAdapter implements CodingAgentAdapter {
       targetRepoPath: request.workspacePath,
     });
     const deadlineMs = start + request.timeoutMs;
-    const messages = [
-      { role: "system", content: prompt.text },
-      {
-        role: "user",
-        content: JSON.stringify({
-          spec: request.handoff.spec,
-          targetStack,
-          workspace,
-          ...(request.repairContext ? { repairContext: request.repairContext } : {}),
-        }),
-      },
-    ];
-    const requestModel = (model: string) =>
+    const baseUserPayload = {
+      spec: request.handoff.spec,
+      targetStack,
+      workspace,
+      ...(request.repairContext ? { repairContext: request.repairContext } : {}),
+    };
+    const requestModel = (model: string, payload: Record<string, unknown>) =>
       fetchWithTransientRetry(
         this.fetchImpl,
         `${this.baseUrl}/chat/completions`,
@@ -245,41 +239,68 @@ export class OpenAICompatibleAdapter implements CodingAgentAdapter {
             temperature: 0,
             max_tokens: 16384,
             response_format: { type: "json_object" },
-            messages,
+            messages: [
+              { role: "system", content: prompt.text },
+              { role: "user", content: JSON.stringify(payload) },
+            ],
           }),
         },
         { deadlineMs, baseDelayMs: this.retryBaseDelayMs },
       );
 
     let usedModel = this.model;
-    let response = await requestModel(usedModel);
-    if (
-      (response.status === 429 || response.status === 503) &&
-      this.fallbackModel &&
-      this.fallbackModel !== this.model &&
-      deadlineMs - Date.now() > 5000
-    ) {
-      await response.body?.cancel().catch(() => {});
-      usedModel = this.fallbackModel;
-      response = await requestModel(usedModel);
+    let proposal: FileEditProposal | undefined;
+    let payload: Record<string, unknown> = baseUserPayload;
+
+    for (let formatAttempt = 1; formatAttempt <= 2; formatAttempt += 1) {
+      let response = await requestModel(usedModel, payload);
+      if (
+        (response.status === 429 || response.status === 503) &&
+        this.fallbackModel &&
+        this.fallbackModel !== usedModel &&
+        deadlineMs - Date.now() > 5000
+      ) {
+        await response.body?.cancel().catch(() => {});
+        usedModel = this.fallbackModel;
+        response = await requestModel(usedModel, payload);
+      }
+
+      if (!response.ok) {
+        const errText = sanitizeForDisplay(await response.text());
+        throw new Error(
+          `OpenAI-compatible request failed (${response.status}): ${errText.slice(0, 200)}`,
+        );
+      }
+
+      const data = (await response.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const content = data.choices?.[0]?.message?.content;
+      if (!content) {
+        throw new Error("OpenAI-compatible response missing message content.");
+      }
+
+      try {
+        proposal = parseEditProposalJson(content);
+        break;
+      } catch (err) {
+        const parseErr = sanitizeForDisplay(err instanceof Error ? err.message : String(err)).slice(
+          0,
+          180,
+        );
+        if (formatAttempt >= 2 || deadlineMs - Date.now() <= 5000) {
+          throw err;
+        }
+        payload = {
+          ...baseUserPayload,
+          formatRepair: `Previous response was invalid or truncated JSON (${parseErr}). Respond with STRICT valid JSON only, modifying only essential target files with concise idiomatic code (<= 160 lines per file) and complete unit tests so the output fits without truncation.`,
+        };
+      }
     }
 
-    if (!response.ok) {
-      const errText = sanitizeForDisplay(await response.text());
-      throw new Error(
-        `OpenAI-compatible request failed (${response.status}): ${errText.slice(0, 200)}`,
-      );
+    if (!proposal) {
+      throw new Error("OpenAI-compatible response did not produce a valid edit proposal.");
     }
-
-    const data = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const content = data.choices?.[0]?.message?.content;
-    if (!content) {
-      throw new Error("OpenAI-compatible response missing message content.");
-    }
-
-    const proposal = parseEditProposalJson(content);
 
     const changedFiles = applyWorkspaceEdits(request.workspacePath, proposal.files);
     return {

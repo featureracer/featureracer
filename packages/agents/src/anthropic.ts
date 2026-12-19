@@ -8,6 +8,7 @@ import {
 import {
   applyWorkspaceEdits,
   collectWorkspaceContext,
+  type FileEditProposal,
   fetchWithTransientRetry,
   parseEditProposalJson,
 } from "./openai-compatible.ts";
@@ -62,50 +63,71 @@ export class AnthropicAdapter implements CodingAgentAdapter {
       policy: request.policy,
       targetRepoPath: request.workspacePath,
     });
-    const response = await fetchWithTransientRetry(
-      this.fetchImpl,
-      `${this.baseUrl}/messages`,
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-api-key": apiKey,
-          "anthropic-version": "2023-06-01",
-        },
-        body: JSON.stringify({
-          model: this.model,
-          max_tokens: 16384,
-          system: prompt.text,
-          messages: [
-            {
-              role: "user",
-              content: JSON.stringify({
-                spec: request.handoff.spec,
-                targetStack,
-                workspace,
-                ...(request.repairContext ? { repairContext: request.repairContext } : {}),
-              }),
-            },
-          ],
-        }),
-      },
-      { deadlineMs: start + request.timeoutMs, baseDelayMs: this.retryBaseDelayMs },
-    );
-
-    if (!response.ok) {
-      const errText = sanitizeForDisplay(await response.text());
-      throw new Error(`Anthropic request failed (${response.status}): ${errText.slice(0, 200)}`);
-    }
-
-    const data = (await response.json()) as {
-      content?: Array<{ type?: string; text?: string }>;
+    const deadlineMs = start + request.timeoutMs;
+    const baseUserPayload = {
+      spec: request.handoff.spec,
+      targetStack,
+      workspace,
+      ...(request.repairContext ? { repairContext: request.repairContext } : {}),
     };
-    const text = data.content?.find((item) => item.type === "text")?.text;
-    if (!text) {
-      throw new Error("Anthropic response missing text content block.");
+    let proposal: FileEditProposal | undefined;
+    let payload: Record<string, unknown> = baseUserPayload;
+
+    for (let formatAttempt = 1; formatAttempt <= 2; formatAttempt += 1) {
+      const response = await fetchWithTransientRetry(
+        this.fetchImpl,
+        `${this.baseUrl}/messages`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-api-key": apiKey,
+            "anthropic-version": "2023-06-01",
+          },
+          body: JSON.stringify({
+            model: this.model,
+            max_tokens: 16384,
+            system: prompt.text,
+            messages: [{ role: "user", content: JSON.stringify(payload) }],
+          }),
+        },
+        { deadlineMs, baseDelayMs: this.retryBaseDelayMs },
+      );
+
+      if (!response.ok) {
+        const errText = sanitizeForDisplay(await response.text());
+        throw new Error(`Anthropic request failed (${response.status}): ${errText.slice(0, 200)}`);
+      }
+
+      const data = (await response.json()) as {
+        content?: Array<{ type?: string; text?: string }>;
+      };
+      const text = data.content?.find((item) => item.type === "text")?.text;
+      if (!text) {
+        throw new Error("Anthropic response missing text content block.");
+      }
+
+      try {
+        proposal = parseEditProposalJson(text);
+        break;
+      } catch (err) {
+        const parseErr = sanitizeForDisplay(err instanceof Error ? err.message : String(err)).slice(
+          0,
+          180,
+        );
+        if (formatAttempt >= 2 || deadlineMs - Date.now() <= 5000) {
+          throw err;
+        }
+        payload = {
+          ...baseUserPayload,
+          formatRepair: `Previous response was invalid or truncated JSON (${parseErr}). Respond with STRICT valid JSON only, modifying only essential target files with concise idiomatic code (<= 160 lines per file) and complete unit tests so the output fits without truncation.`,
+        };
+      }
     }
 
-    const proposal = parseEditProposalJson(text);
+    if (!proposal) {
+      throw new Error("Anthropic response did not produce a valid edit proposal.");
+    }
 
     const changedFiles = applyWorkspaceEdits(request.workspacePath, proposal.files);
     return {
