@@ -96,7 +96,7 @@ Follow the full copy-pasteable runbook in [docs/live-onboarding.md](docs/live-on
 
 1. Generate an Ed25519 handoff keypair (`node dist/cli.js init`) and create protected environment `featureracer-signer`.
 2. Author and validate your secret-backed control-plane policy (`node dist/cli.js policy check --config <policy.json>`), then upload single-line base64 to `FEATURERACER_CONTROL_POLICY_JSON`.
-3. Install [examples/workflows/featureracer-automated.yml](examples/workflows/featureracer-automated.yml) and [examples/workflows/featureracer-qa.yml](examples/workflows/featureracer-qa.yml) pinned to `featureracer/featureracer@ba102bdbf4f153b612baf9f4d73008f0eb21490e1d85e71aa93cdcba66842f73 # v0.8.1`.
+3. Install [examples/workflows/featureracer-automated.yml](examples/workflows/featureracer-automated.yml) and [examples/workflows/featureracer-qa.yml](examples/workflows/featureracer-qa.yml) pinned to `featureracer/featureracer@139b16d028c6fa8cbdc9cdc50dddb2e9d09835a8475fb265832eb7879736a86d # v0.8.2`.
 4. Choose **Bot-to-Bot Split Mode** (configure `HEXYBOT_TRUSTED_SPEC_BOTS` on the target repo) and/or **Built-In Mode** (configure `OPENAI_API_KEY` + optional `OPENAI_BASE_URL`/`OPENAI_MODEL` or `ANTHROPIC_API_KEY`).
 5. Optionally configure GitHub App credentials (`FEATURERACER_APP_ID` + `FEATURERACER_APP_PRIVATE_KEY`) for short-lived installation tokens, formal `APPROVE` badges, and PR CI triggers.
 
