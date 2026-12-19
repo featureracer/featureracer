@@ -190,10 +190,63 @@ function collectSensitiveTokens(
   return [...tokens].sort((a, b) => b.length - a.length);
 }
 
+const CONVENTIONAL_PREFIX_RE =
+  /^(?:feat|fix|refactor|chore|perf|docs|style|test|build|ci)(?:\([^)]+\))?!?:\s*/i;
+
+const THIRD_PARTY_BRAND_REPLACEMENTS: ReadonlyArray<readonly [RegExp, string]> = [
+  [
+    /(?<![A-Za-z0-9_-])(?:Claude\s+Code|Codex|Claude|Gemini|Antigravity|OpenAI|Anthropic|ChatGPT|Copilot|DeepSeek|Mistral|Perplexity|Ollama|LM\s+Studio)(?![A-Za-z0-9_-])/gi,
+    "model provider",
+  ],
+  [
+    /(?<![A-Za-z0-9_-])(?:Bitwarden|1Password|LastPass|Dashlane|KeePass)(?![A-Za-z0-9_-])/gi,
+    "credential vault",
+  ],
+  [/(?<![A-Za-z0-9_-])(?:Gmail|Outlook)(?![A-Za-z0-9_-])/gi, "mail client"],
+  [
+    /(?<![A-Za-z0-9_-])(?:Google\s+Workspace|Microsoft\s+365|Notion|Confluence|Airtable)(?![A-Za-z0-9_-])/gi,
+    "external workspace",
+  ],
+  [
+    /(?<![A-Za-z0-9_-])(?:Microsoft\s+Teams|Slack|Discord|Telegram|WhatsApp|iMessage)(?![A-Za-z0-9_-])/gi,
+    "messaging channel",
+  ],
+  [/(?<![A-Za-z0-9_-])(?:Chrome|Chromium|Safari|Firefox)(?![A-Za-z0-9_-])/gi, "web browser"],
+  [/(?<![A-Za-z0-9_-])(?:Brave|Arc)(?![A-Za-z0-9_<-])/g, "web browser"],
+  [/(?<![A-Za-z0-9_-])(?:Jira|Asana|Trello)(?![A-Za-z0-9_-])/gi, "issue tracker"],
+  [/(?<![A-Za-z0-9_-])Linear(?![A-Za-z0-9_-])/g, "issue tracker"],
+  [
+    /(?<![A-Za-z0-9_-])(?:Visual\s+Studio\s+Code|VS\s+Code|Windsurf)(?![A-Za-z0-9_-])/gi,
+    "code editor",
+  ],
+  [/(?<![A-Za-z0-9_-])(?:Cursor|Zed)(?![A-Za-z0-9_-])/g, "code editor"],
+  [/(?<![A-Za-z0-9_-])(?:Stripe|PayPal)(?![A-Za-z0-9_-])/gi, "payment provider"],
+  [/(?<![A-Za-z0-9_-])(?:Okta|Auth0)(?![A-Za-z0-9_-])/gi, "identity provider"],
+];
+
+function stripConventionalPrefix(text: string): string {
+  const stripped = text.replace(CONVENTIONAL_PREFIX_RE, "").trim();
+  if (!stripped) return "";
+  return `${stripped[0]?.toUpperCase() ?? ""}${stripped.slice(1)}`;
+}
+
+function truncateAtWordBoundary(text: string, maxLen: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  const sliced = trimmed.slice(0, maxLen);
+  const lastSpace = sliced.lastIndexOf(" ");
+  const cut = lastSpace >= 24 ? sliced.slice(0, lastSpace) : sliced;
+  return cut
+    .replace(/\s+\b(?:a|an|the|in|on|for|with|to|by|at|of|and|or|from)$/i, "")
+    .replace(/[,;:.\-\s]+$/g, "")
+    .trim();
+}
+
 function stripSourceIdentity(
   text: string,
   source: TrackedProductSource,
   allSources?: readonly TrackedProductSource[],
+  redactedTerms?: readonly string[],
 ): string {
   let cleaned = sanitizeForDisplay(text)
     .replace(/```[\s\S]*?```/g, " ")
@@ -219,7 +272,21 @@ function stripSourceIdentity(
     );
   }
 
-  return cleaned
+  for (const [pattern, replacement] of THIRD_PARTY_BRAND_REPLACEMENTS) {
+    cleaned = cleaned.replace(pattern, replacement);
+  }
+
+  for (const rawTerm of redactedTerms ?? []) {
+    const term = rawTerm.trim();
+    if (term.length < 2) continue;
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    cleaned = cleaned.replace(
+      new RegExp(`(?<![A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])`, "gi"),
+      "external service",
+    );
+  }
+
+  const normalized = cleaned
     .replace(/\b(?:copied\s+from|cloned\s+from|mirror\w*|competitor\w*)\b/gi, " ")
     .replace(/["“”]/g, "")
     .replace(/\s+/g, " ")
@@ -227,12 +294,15 @@ function stripSourceIdentity(
     .replace(/\s+\b(?:in|on|for|with|to|by|at|from)$/i, "")
     .replace(/\s*[,;:.]+$/g, "")
     .trim();
+
+  return stripConventionalPrefix(normalized);
 }
 
 function extractBullets(
   body: string,
   source: TrackedProductSource,
   allSources?: readonly TrackedProductSource[],
+  redactedTerms?: readonly string[],
 ): string[] {
   const lines = body
     .replace(/```[\s\S]*?```/g, "")
@@ -246,9 +316,9 @@ function extractBullets(
     if (PACKAGING_NOISE_RES.some((re) => re.test(rawBullet))) {
       continue;
     }
-    const stripped = stripSourceIdentity(rawBullet, source, allSources);
+    const stripped = stripSourceIdentity(rawBullet, source, allSources, redactedTerms);
     if (stripped.length >= 12) {
-      bullets.push(stripped.slice(0, 180));
+      bullets.push(truncateAtWordBoundary(stripped, 180));
     }
     if (bullets.length >= 6) break;
   }
@@ -261,7 +331,10 @@ function extractBullets(
       .filter((line) => line.length >= 15 && !/^#+\s/.test(line))
       .filter((line) => !PACKAGING_NOISE_RES.some((re) => re.test(line)));
     for (const s of sentences) {
-      const stripped = stripSourceIdentity(s, source, allSources).slice(0, 180);
+      const stripped = truncateAtWordBoundary(
+        stripSourceIdentity(s, source, allSources, redactedTerms),
+        180,
+      );
       if (stripped.length >= 12) {
         bullets.push(stripped);
         break;
@@ -302,11 +375,13 @@ export function sanitizeReleaseNotesToBehavioralSignal(input: {
   targetRepoPath?: string;
   policy?: FeatureRacerPolicy;
 }): IntelligenceSignal {
-  const bullets = extractBullets(input.body ?? "", input.source, input.allSources);
+  const redactedTerms = input.policy?.intake.redactedTerms;
+  const bullets = extractBullets(input.body ?? "", input.source, input.allSources, redactedTerms);
   const strippedReleaseName = stripSourceIdentity(
     input.releaseName && input.releaseName !== input.tagName ? input.releaseName : "",
     input.source,
     input.allSources,
+    redactedTerms,
   );
   const titleCandidate =
     bullets[0] && bullets[0].length >= 8
@@ -314,7 +389,7 @@ export function sanitizeReleaseNotesToBehavioralSignal(input: {
       : strippedReleaseName.length >= 8
         ? strippedReleaseName
         : "Release behavioral workflow capability";
-  const title = titleCandidate.slice(0, 72).trim();
+  const title = truncateAtWordBoundary(titleCandidate, 72);
 
   const desiredCapabilities =
     bullets.length > 0

@@ -78,6 +78,7 @@ export type FeatureRacerPolicy = {
     allowedSourceKinds: SourceKind[];
     maxSignalBytes: number;
     trackedSources?: TrackedProductSource[];
+    redactedTerms?: string[];
   };
   approvals: {
     mode: ApprovalMode;

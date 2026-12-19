@@ -31,6 +31,7 @@ Policies are validated against `schemas/policy.schema.json` by `parsePolicy` in 
 - `allowedSourceKinds`: Allowed signal categories (`synthetic_fixture`, `internal_prd`, `customer_feedback`, `public_docs`, `live_web_scrape`, `competitor_source_code`).
 - `maxSignalBytes`: Maximum canonical JSON byte size (`1024..262144`).
 - `trackedSources`: Optional array of tracked reference products (`sourceId`, `label`, `repoOrProductUrl`, `licenseClass`, `spdxLicense`, `ingestionMode`, `enabled`, `publicDocsUrls`).
+- `redactedTerms`: Optional array of up to `100` additional terms (`2..80` chars each) scrubbed from upstream release/doc text alongside the built-in third-party vendor/product replacements (`model provider`, `credential vault`, `mail client`, `external workspace`, `messaging channel`, `web browser`, `issue tracker`, `code editor`, `payment provider`, `identity provider`), conventional-commit prefixes, and word-boundary title truncation.
 
 ### `approvals`
 

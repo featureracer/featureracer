@@ -39,6 +39,7 @@ import {
   runPublishSpecPhase,
   runSignPhase,
   SPEC_ISSUE_MARKER_PREFIX,
+  sanitizeReleaseNotesToBehavioralSignal,
   saveOpaqueUpstreamState,
   verifyWebhookSignature,
 } from "@featureracer/github";
@@ -1407,5 +1408,49 @@ test("publish-spec handoff, bot-only question command gating, and clean-room Q&A
         questionAuthor: "peerbot[bot]",
       }),
     /external reference/,
+  );
+});
+
+test("sanitizeReleaseNotesToBehavioralSignal scrubs third-party brands, custom redactedTerms, conventional prefixes, and mid-word cuts", () => {
+  const policy = structuredClone(DEFAULT_POLICY);
+  policy.intake.redactedTerms = ["AcmeVault", "FooSync"];
+  const source = {
+    sourceId: "ref-cloud-notes",
+    label: "ExampleDesk",
+    repoOrProductUrl: "https://github.com/exampleorg/exampledesk",
+    licenseClass: "proprietary_or_other" as const,
+    ingestionMode: "public_behavioral_only" as const,
+    enabled: true,
+  };
+
+  const signal = sanitizeReleaseNotesToBehavioralSignal({
+    source,
+    allSources: [source],
+    tagName: "v1.2.3",
+    releaseName: "Release v1.2.3",
+    policy,
+    body: [
+      "- fix(drivers): refuse redirects when a Codex endpoint's model list is probed cleanly across sessions",
+      "- refactor(server): recover Gemini chats when Antigravity cannot summarize saved media",
+      "- Fold sent Gmail cards into one expandable row and keep Bitwarden entries isolated in Chrome",
+      "- Sync AcmeVault records using FooSync while preserving linear cursor and Arc<T> references",
+    ].join("\n"),
+  });
+
+  const combined = [signal.title, ...signal.desiredCapabilities].join("\n");
+  assert.equal(
+    /codex|gemini|antigravity|bitwarden|gmail|chrome|acmevault|foosync/i.test(combined),
+    false,
+  );
+  assert.equal(/\b(?:fix|refactor)\([^)]+\):/i.test(combined), false);
+  assert.ok(combined.includes("model provider"));
+  assert.ok(combined.includes("credential vault"));
+  assert.ok(combined.includes("mail client"));
+  assert.ok(combined.includes("web browser"));
+  assert.ok(combined.includes("external service"));
+  assert.ok(combined.includes("linear cursor and Arc<T>"));
+  assert.equal(
+    signal.title,
+    "Refuse redirects when a model provider endpoint's model list is probed",
   );
 });
