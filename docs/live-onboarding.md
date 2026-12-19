@@ -132,10 +132,10 @@ base64 < ./state/my-app/featureracer.policy.json | tr -d '\n' | gh secret set FE
 
 ## 3. Install Split-Privilege GitHub Workflows
 
-Copy [examples/workflows/featureracer-automated.yml](../examples/workflows/featureracer-automated.yml) and [examples/workflows/featureracer-qa.yml](../examples/workflows/featureracer-qa.yml) into `.github/workflows/` of `OWNER/REPO`, replacing `uses: ./` with the pinned `v0.7.0` commit SHA:
+Copy [examples/workflows/featureracer-automated.yml](../examples/workflows/featureracer-automated.yml) and [examples/workflows/featureracer-qa.yml](../examples/workflows/featureracer-qa.yml) into `.github/workflows/` of `OWNER/REPO`, replacing `uses: ./` with the pinned `v0.7.1` commit SHA:
 
 ```yaml
-uses: featureracer/featureracer@b66da9e009f079cd3fb9b4e42816e1c5875dcbadf0a4ada6a24666bcb6adeb5f # v0.7.0
+uses: featureracer/featureracer@967ab2f012f6b4c207feb152da34ad96ffa2915dfb4d48f235d5faf060a99410 # v0.7.1
 ```
 
 Keep top-level `permissions: {}` so only `publish` / `publish-spec` / `qa` / `review` receive write scopes, and `engineer` stays `contents: read`.
