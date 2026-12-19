@@ -8,6 +8,7 @@ import {
   type ChangedFileEntry,
   type CheckExecution,
   digestValue,
+  extractAddedLinesFromUnifiedDiff,
   type FeatureRacerPolicy,
   isProtectedPath,
   type SignedHandoff,
@@ -176,12 +177,26 @@ export async function verifyWorkspace(input: {
       extraPatchChunks.push(formatAddedFileUnifiedDiff(record.path, fileText));
     }
 
+    const addedContent =
+      record.status === "added"
+        ? fileText
+        : extractAddedLinesFromUnifiedDiff(
+            safeGit(workspacePath, [
+              "diff",
+              "-U0",
+              "--no-ext-diff",
+              "--no-textconv",
+              "HEAD",
+              "--",
+              record.path,
+            ]),
+          );
     changedFiles.push({ path: record.path, status: record.status, bytes: fileBytes });
     patchReports.push({
       path: record.path,
       status: record.status,
       bytes: fileBytes,
-      addedContent: fileText,
+      addedContent,
     });
     digestInputs.push({ path: record.path, status: record.status, content: fileText });
   }

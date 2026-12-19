@@ -5,6 +5,7 @@ import {
   canonicalJson,
   containsUnsafeChars,
   digestValue,
+  extractAddedLinesFromUnifiedDiff,
   isProtectedPath,
   sanitizeForDisplay,
   scanCleanRoomTaint,
@@ -40,6 +41,49 @@ test("scanSecrets detects secrets and redacts previews", () => {
     true,
   );
   assert.equal(sanitizeForDisplay(`header ${fakeBasic}`), "header [REDACTED]");
+
+  // Quoted and unquoted env/config assignments still trigger inline_secret_assignment.
+  assert.equal(
+    scanSecrets('api_key = "real_secret_value"').some((f) => f.rule === "inline_secret_assignment"),
+    true,
+  );
+  assert.equal(
+    scanSecrets("API_KEY=abcdef123456").some((f) => f.rule === "inline_secret_assignment"),
+    true,
+  );
+  // Method calls, function calls, and dotted property reads are not secret literals.
+  assert.equal(
+    scanSecrets('let apikey = vault.add_api_key("provider-a", "dummy-ref")').some(
+      (f) => f.rule === "inline_secret_assignment",
+    ),
+    false,
+  );
+  assert.equal(
+    scanSecrets("let password = fetchSecretValue()").some(
+      (f) => f.rule === "inline_secret_assignment",
+    ),
+    false,
+  );
+  assert.equal(
+    scanSecrets("let password = config.password").some(
+      (f) => f.rule === "inline_secret_assignment",
+    ),
+    false,
+  );
+});
+
+test("extractAddedLinesFromUnifiedDiff extracts only hunk additions", () => {
+  const diff = [
+    "diff --git a/src/a.ts b/src/a.ts",
+    "--- a/src/a.ts",
+    "+++ b/src/a.ts",
+    "@@ -1,2 +1,3 @@",
+    ' assert.throws(() => normalize("https://user:pass@example.test"));',
+    "-const old = 1;",
+    "+const next = 2;",
+    "+++counter;",
+  ].join("\n");
+  assert.equal(extractAddedLinesFromUnifiedDiff(diff), "const next = 2;\n++counter;");
 });
 
 test("scanCleanRoomTaint detects fenced code, competitor URLs, copyrights, and prompt injection", () => {

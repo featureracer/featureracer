@@ -17,7 +17,7 @@ const SECRET_RULES: ReadonlyArray<{ rule: string; pattern: RegExp }> = [
   {
     rule: "inline_secret_assignment",
     pattern:
-      /(?:api[-_]?key|client[-_]?secret|access[-_]?token|auth[-_]?token|password|passwd)\s*[:=]\s*["'`]?(?!(?:string|number|boolean|unknown|undefined|null)\b)[A-Za-z0-9+/_.-]{8,}/i,
+      /(?:api[-_]?key|client[-_]?secret|access[-_]?token|auth[-_]?token|password|passwd)\s*[:=]\s*(?!(?:["'`])?(?:string|number|boolean|unknown|undefined|null)\b)(?:["'`][A-Za-z0-9+/_.-]{8,}["'`]|[A-Za-z0-9+/_-]{8,}(?![A-Za-z0-9_.(]))/i,
   },
 ];
 
@@ -77,6 +77,25 @@ function walkStrings(
 
 export function containsUnsafeChars(text: string, allowMultiline = false): boolean {
   return allowMultiline ? UNSAFE_MULTILINE_RE.test(text) : UNSAFE_SINGLE_LINE_RE.test(text);
+}
+
+export function extractAddedLinesFromUnifiedDiff(diff: string): string {
+  const added: string[] = [];
+  let inHunk = false;
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+      continue;
+    }
+    if (line.startsWith("@@ ")) {
+      inHunk = true;
+      continue;
+    }
+    if (inHunk && line.startsWith("+")) {
+      added.push(line.slice(1));
+    }
+  }
+  return added.join("\n");
 }
 
 export function scanSecrets(value: unknown): TaintFinding[] {

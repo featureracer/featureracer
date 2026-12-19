@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   type CheckExecution,
+  extractAddedLinesFromUnifiedDiff,
   type FeatureRacerPolicy,
   isProtectedPath,
   type PrAutomationPolicy,
@@ -369,7 +370,19 @@ function auditPullRequestDiff(input: {
 
     const absFile = resolve(absRoot, entry.path);
     if (!absFile.startsWith(`${absRoot}/`) || !existsSync(absFile)) continue;
-    const content = readFileSync(absFile, "utf8");
+    const content = entry.status.startsWith("A")
+      ? readFileSync(absFile, "utf8")
+      : extractAddedLinesFromUnifiedDiff(
+          gitRun(repoDir, [
+            "diff",
+            "-U0",
+            "--no-ext-diff",
+            "--no-textconv",
+            `${diffBase}..HEAD`,
+            "--",
+            entry.path,
+          ]),
+        );
     for (const secret of scanSecrets(content)) {
       violations.push(`Secret (${secret.rule}) detected in "${entry.path}": ${secret.preview}`);
     }
