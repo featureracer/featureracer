@@ -837,3 +837,138 @@ test("SyntheticCodingAgent bootstraps empty repository as Rust workspace from ta
     rmSync(bootstrapDir, { recursive: true, force: true });
   }
 });
+
+test("LLM adapters retry transient 503 responses and fall back to fallbackModel", async () => {
+  const paidPolicy: FeatureRacerPolicy = structuredClone(DEFAULT_POLICY);
+  paidPolicy.features.paidModelCalls = true;
+  paidPolicy.agents.allowedProviders = ["openai-compatible", "anthropic"];
+  paidPolicy.agents.maxBudgetUsd = 5;
+  const handoff = makeSignedHandoff(paidPolicy);
+
+  const prevOpenAiKey = process.env.OPENAI_API_KEY;
+  const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+  process.env.OPENAI_API_KEY = "sk-test-retry-openai";
+  process.env.ANTHROPIC_API_KEY = "sk-ant-test-retry";
+
+  const dir = mkdtempSync(join(tmpdir(), "featureracer-agent-retry-"));
+  try {
+    // 1. OpenAI-compatible recovers from 503 -> 503 -> 200.
+    let retryCalls = 0;
+    const retryAdapter = new OpenAICompatibleAdapter({
+      model: "primary-model",
+      retryBaseDelayMs: 1,
+      fetchImpl: async () => {
+        retryCalls += 1;
+        if (retryCalls < 3) {
+          return new Response(JSON.stringify({ error: "busy" }), { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: "recovered",
+                    files: [{ path: "src/recovered.js", content: "export const ok = true;\n" }],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    const retryRes = await retryAdapter.execute({
+      runId: "run-retry-ok",
+      handoff,
+      workspacePath: dir,
+      policy: paidPolicy,
+      timeoutMs: 10000,
+    });
+    assert.equal(retryCalls, 3);
+    assert.equal(retryRes.model, "primary-model");
+
+    // 2. OpenAI-compatible falls back to fallbackModel when primary stays 503.
+    const seenModels: string[] = [];
+    const fallbackAdapter = new OpenAICompatibleAdapter({
+      model: "primary-model",
+      fallbackModel: "backup-model",
+      retryBaseDelayMs: 1,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+        seenModels.push(body.model ?? "");
+        if (body.model === "primary-model") {
+          return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: "fallback succeeded",
+                    files: [{ path: "src/fallback.js", content: "export const fb = true;\n" }],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    const fbRes = await fallbackAdapter.execute({
+      runId: "run-fallback-ok",
+      handoff,
+      workspacePath: dir,
+      policy: paidPolicy,
+      timeoutMs: 10000,
+    });
+    assert.equal(fbRes.model, "backup-model");
+    assert.equal(seenModels.filter((m) => m === "primary-model").length, 4);
+    assert.equal(seenModels.at(-1), "backup-model");
+
+    // 3. Anthropic recovers from 503 -> 200.
+    let antCalls = 0;
+    const antAdapter = new AnthropicAdapter({
+      model: "claude-test",
+      retryBaseDelayMs: 1,
+      fetchImpl: async () => {
+        antCalls += 1;
+        if (antCalls === 1) {
+          return new Response(JSON.stringify({ error: "overloaded" }), { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  summary: "anthropic recovered",
+                  files: [{ path: "src/ant.js", content: "export const ant = true;\n" }],
+                }),
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    const antRes = await antAdapter.execute({
+      runId: "run-ant-retry",
+      handoff,
+      workspacePath: dir,
+      policy: paidPolicy,
+      timeoutMs: 10000,
+    });
+    assert.equal(antCalls, 2);
+    assert.equal(antRes.model, "claude-test");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    if (prevOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevOpenAiKey;
+    if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+  }
+});

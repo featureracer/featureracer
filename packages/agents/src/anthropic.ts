@@ -8,6 +8,7 @@ import {
 import {
   applyWorkspaceEdits,
   collectWorkspaceContext,
+  fetchWithTransientRetry,
   parseEditProposalJson,
 } from "./openai-compatible.ts";
 
@@ -16,6 +17,7 @@ export class AnthropicAdapter implements CodingAgentAdapter {
   readonly model: string;
   readonly isPaid = true;
   readonly requiresExternalCli = false;
+  private readonly retryBaseDelayMs: number;
   private readonly baseUrl: string;
   private readonly apiKeyEnvVar: string;
   private readonly fetchImpl: typeof fetch;
@@ -23,12 +25,14 @@ export class AnthropicAdapter implements CodingAgentAdapter {
 
   constructor(options?: {
     model?: string;
+    retryBaseDelayMs?: number;
     baseUrl?: string;
     apiKeyEnvVar?: string;
     fetchImpl?: typeof fetch;
     estimatedCostUsd?: number;
   }) {
     this.model = options?.model ?? (process.env.ANTHROPIC_MODEL || "claude-sonnet-4-5");
+    this.retryBaseDelayMs = options?.retryBaseDelayMs ?? 1500;
     this.baseUrl = (
       options?.baseUrl ??
       (process.env.ANTHROPIC_BASE_URL || "https://api.anthropic.com/v1")
@@ -58,31 +62,35 @@ export class AnthropicAdapter implements CodingAgentAdapter {
       policy: request.policy,
       targetRepoPath: request.workspacePath,
     });
-    const response = await this.fetchImpl(`${this.baseUrl}/messages`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
+    const response = await fetchWithTransientRetry(
+      this.fetchImpl,
+      `${this.baseUrl}/messages`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model: this.model,
+          max_tokens: 16384,
+          system: prompt.text,
+          messages: [
+            {
+              role: "user",
+              content: JSON.stringify({
+                spec: request.handoff.spec,
+                targetStack,
+                workspace,
+                ...(request.repairContext ? { repairContext: request.repairContext } : {}),
+              }),
+            },
+          ],
+        }),
       },
-      body: JSON.stringify({
-        model: this.model,
-        max_tokens: 16384,
-        system: prompt.text,
-        messages: [
-          {
-            role: "user",
-            content: JSON.stringify({
-              spec: request.handoff.spec,
-              targetStack,
-              workspace,
-              ...(request.repairContext ? { repairContext: request.repairContext } : {}),
-            }),
-          },
-        ],
-      }),
-      signal: AbortSignal.timeout(request.timeoutMs),
-    });
+      { deadlineMs: start + request.timeoutMs, baseDelayMs: this.retryBaseDelayMs },
+    );
 
     if (!response.ok) {
       const errText = sanitizeForDisplay(await response.text());

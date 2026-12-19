@@ -125,11 +125,52 @@ export function applyWorkspaceEdits(
   return changed;
 }
 
+const TRANSIENT_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+export async function fetchWithTransientRetry(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: Omit<RequestInit, "signal">,
+  options: { deadlineMs: number; maxAttempts?: number; baseDelayMs?: number },
+): Promise<Response> {
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 4);
+  const baseDelayMs = Math.max(0, options.baseDelayMs ?? 1500);
+  let lastResponse: Response | undefined;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const remainingMs = Math.max(1, options.deadlineMs - Date.now());
+    const response = await fetchImpl(url, {
+      ...init,
+      signal: AbortSignal.timeout(remainingMs),
+    });
+    lastResponse = response;
+    if (!TRANSIENT_HTTP_STATUSES.has(response.status) || attempt === maxAttempts) {
+      return response;
+    }
+    const timeLeft = options.deadlineMs - Date.now();
+    if (timeLeft <= 100) {
+      return response;
+    }
+    await response.body?.cancel().catch(() => {});
+    const delayMs = Math.min(baseDelayMs * 2 ** (attempt - 1), Math.max(0, timeLeft - 100));
+    if (delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+
+  if (!lastResponse) {
+    throw new Error("Transient retry loop exited without issuing a request.");
+  }
+  return lastResponse;
+}
+
 export class OpenAICompatibleAdapter implements CodingAgentAdapter {
   readonly provider = "openai-compatible" as const;
   readonly model: string;
   readonly isPaid = true;
   readonly requiresExternalCli = false;
+  private readonly fallbackModel?: string;
+  private readonly retryBaseDelayMs: number;
   private readonly baseUrl: string;
   private readonly apiKeyEnvVar: string;
   private readonly fetchImpl: typeof fetch;
@@ -137,12 +178,16 @@ export class OpenAICompatibleAdapter implements CodingAgentAdapter {
 
   constructor(options?: {
     model?: string;
+    fallbackModel?: string;
+    retryBaseDelayMs?: number;
     baseUrl?: string;
     apiKeyEnvVar?: string;
     fetchImpl?: typeof fetch;
     estimatedCostUsd?: number;
   }) {
     this.model = options?.model ?? (process.env.OPENAI_MODEL || "gpt-4.1-mini");
+    this.fallbackModel = options?.fallbackModel ?? (process.env.OPENAI_FALLBACK_MODEL || undefined);
+    this.retryBaseDelayMs = options?.retryBaseDelayMs ?? 1500;
     this.baseUrl = (
       options?.baseUrl ??
       (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1")
@@ -172,32 +217,52 @@ export class OpenAICompatibleAdapter implements CodingAgentAdapter {
       policy: request.policy,
       targetRepoPath: request.workspacePath,
     });
-    const response = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${apiKey}`,
+    const deadlineMs = start + request.timeoutMs;
+    const messages = [
+      { role: "system", content: prompt.text },
+      {
+        role: "user",
+        content: JSON.stringify({
+          spec: request.handoff.spec,
+          targetStack,
+          workspace,
+          ...(request.repairContext ? { repairContext: request.repairContext } : {}),
+        }),
       },
-      body: JSON.stringify({
-        model: this.model,
-        temperature: 0,
-        max_tokens: 16384,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: prompt.text },
-          {
-            role: "user",
-            content: JSON.stringify({
-              spec: request.handoff.spec,
-              targetStack,
-              workspace,
-              ...(request.repairContext ? { repairContext: request.repairContext } : {}),
-            }),
+    ];
+    const requestModel = (model: string) =>
+      fetchWithTransientRetry(
+        this.fetchImpl,
+        `${this.baseUrl}/chat/completions`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${apiKey}`,
           },
-        ],
-      }),
-      signal: AbortSignal.timeout(request.timeoutMs),
-    });
+          body: JSON.stringify({
+            model,
+            temperature: 0,
+            max_tokens: 16384,
+            response_format: { type: "json_object" },
+            messages,
+          }),
+        },
+        { deadlineMs, baseDelayMs: this.retryBaseDelayMs },
+      );
+
+    let usedModel = this.model;
+    let response = await requestModel(usedModel);
+    if (
+      (response.status === 429 || response.status === 503) &&
+      this.fallbackModel &&
+      this.fallbackModel !== this.model &&
+      deadlineMs - Date.now() > 5000
+    ) {
+      await response.body?.cancel().catch(() => {});
+      usedModel = this.fallbackModel;
+      response = await requestModel(usedModel);
+    }
 
     if (!response.ok) {
       const errText = sanitizeForDisplay(await response.text());
@@ -223,7 +288,7 @@ export class OpenAICompatibleAdapter implements CodingAgentAdapter {
       handoffId: request.handoff.handoffId,
       specDigest: request.handoff.specDigest,
       provider: this.provider,
-      model: this.model,
+      model: usedModel,
       promptDigest: prompt.digest,
       summary: sanitizeForDisplay(proposal.summary).slice(0, 2000),
       changedFiles,
