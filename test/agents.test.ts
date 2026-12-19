@@ -9,7 +9,9 @@ import {
   AnthropicAdapter,
   buildCliSanitizedEnv,
   buildModelProfileCatalog,
+  collectWorkspaceContext,
   ExternalCliAgentAdapter,
+  extractPriorityExcerptPaths,
   OpenAICompatibleAdapter,
   SyntheticCodingAgent,
   selectModelProfile,
@@ -1048,5 +1050,58 @@ test("LLM adapters recover from truncated JSON via automatic formatRepair retry"
     else process.env.OPENAI_API_KEY = prevOpenAiKey;
     if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
     else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+  }
+});
+
+test("collectWorkspaceContext prioritizes target module and failing files from repairContext", () => {
+  const dir = mkdtempSync(join(tmpdir(), "featureracer-priority-ctx-"));
+  try {
+    mkdirSync(join(dir, "crates", "app-core", "src"), { recursive: true });
+    const failingPath = "crates/app-core/src/custom_guard.rs";
+    const targetModule = "crates/app-core/src/target_mod.rs";
+    writeFileSync(join(dir, failingPath), "pub struct Guard { pub ok: bool }\n", "utf8");
+    writeFileSync(join(dir, targetModule), "pub fn run() -> bool { true }\n", "utf8");
+
+    const policy = structuredClone(DEFAULT_POLICY);
+    const keys = generateSigningKeyPair();
+    const spec = draftCleanRoomSpec(approvedSignal, policy);
+    spec.targetModule = targetModule;
+    const handoff = signHandoff({
+      spec,
+      approval: {
+        actor: "featureracer-automation",
+        actorType: "Automation",
+        approvedAt: "2026-12-19T11:00:00.000Z",
+      },
+      policy,
+      privateKeyPem: keys.privateKeyPem,
+    });
+
+    const priority = extractPriorityExcerptPaths({
+      runId: "r-prio",
+      handoff,
+      workspacePath: dir,
+      policy,
+      timeoutMs: 10000,
+      repairContext: {
+        attempt: 1,
+        previousSummary: "draft",
+        failedChecks: [
+          {
+            command: ["cargo", "test"],
+            exitCode: 101,
+            outputSnippet:
+              "error: expected `,`\n --> crates/app-core/src/custom_guard.rs:1:20\n --> .env:1:1\n --> ../outside.rs:1:1",
+          },
+        ],
+        violations: ["Check failed"],
+      },
+    });
+    assert.deepEqual(priority, [targetModule, failingPath]);
+    const ctx = collectWorkspaceContext(dir, priority);
+    assert.ok(ctx.excerpts[failingPath]?.includes("pub struct Guard"));
+    assert.ok(ctx.excerpts[targetModule]?.includes("pub fn run"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

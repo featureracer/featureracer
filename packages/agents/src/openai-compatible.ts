@@ -25,6 +25,38 @@ const CONTEXT_EXCERPT_RE =
 const MAX_EXCERPT_FILES = 12;
 const MAX_EXCERPT_FILE_BYTES = 6144;
 const MAX_TOTAL_EXCERPT_BYTES = 32 * 1024;
+const ERROR_FILE_PATH_RE =
+  /(?:^|[\s"'`(>])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|json|toml))(?::\d+|[\s"'`),]|$)/gm;
+
+/**
+ * Extracts prioritized workspace-relative file paths (target module and files named in repair errors).
+ */
+export function extractPriorityExcerptPaths(request: AgentExecutionRequest): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string | undefined): void => {
+    if (!raw) return;
+    const normalized = raw.replace(/^\.\//, "").trim();
+    if (!normalized || normalized.startsWith("/") || normalized.includes("..")) return;
+    if (isProtectedPath(normalized) || seen.has(normalized)) return;
+    seen.add(normalized);
+    found.push(normalized);
+  };
+  add(request.handoff.spec.targetModule);
+  const repair = request.repairContext;
+  if (repair) {
+    const blobs = [
+      ...repair.violations,
+      ...repair.failedChecks.map((check) => check.outputSnippet),
+    ];
+    for (const blob of blobs) {
+      for (const match of blob.matchAll(ERROR_FILE_PATH_RE)) {
+        add(match[1]);
+      }
+    }
+  }
+  return found;
+}
 
 /**
  * Strips optional markdown code fences and parses a coding agent's FileEditProposal JSON.
@@ -43,7 +75,10 @@ export function parseEditProposalJson(rawText: string): FileEditProposal {
 /**
  * Collects a bounded, secret-free summary of target workspace files for coding agents.
  */
-export function collectWorkspaceContext(workspacePath: string): WorkspaceContextSummary {
+export function collectWorkspaceContext(
+  workspacePath: string,
+  priorityPaths?: readonly string[],
+): WorkspaceContextSummary {
   const absRoot = resolve(workspacePath);
   const files: string[] = [];
 
@@ -76,22 +111,29 @@ export function collectWorkspaceContext(workspacePath: string): WorkspaceContext
   const excerpts: Record<string, string> = {};
   let totalExcerptBytes = 0;
   let excerptCount = 0;
+  const addExcerpt = (relPath: string): void => {
+    if (excerptCount >= MAX_EXCERPT_FILES || totalExcerptBytes >= MAX_TOTAL_EXCERPT_BYTES) return;
+    if (relPath in excerpts || isProtectedPath(relPath)) return;
+    const absPath = resolve(absRoot, relPath);
+    if (!absPath.startsWith(`${absRoot}/`) || !existsSync(absPath)) return;
+    try {
+      const remaining = MAX_TOTAL_EXCERPT_BYTES - totalExcerptBytes;
+      const limit = Math.min(MAX_EXCERPT_FILE_BYTES, remaining);
+      const text = sanitizeForDisplay(readFileSync(absPath, "utf8")).slice(0, limit);
+      excerpts[relPath] = text;
+      totalExcerptBytes += Buffer.byteLength(text, "utf8");
+      excerptCount += 1;
+    } catch {
+      // Ignore unreadable optional excerpt files.
+    }
+  };
+  for (const relPath of priorityPaths ?? []) {
+    addExcerpt(relPath);
+  }
   for (const relPath of files) {
     if (excerptCount >= MAX_EXCERPT_FILES || totalExcerptBytes >= MAX_TOTAL_EXCERPT_BYTES) break;
-    if (!CONTEXT_EXCERPT_RE.test(relPath) || isProtectedPath(relPath)) continue;
-    const absPath = join(absRoot, relPath);
-    if (existsSync(absPath)) {
-      try {
-        const remaining = MAX_TOTAL_EXCERPT_BYTES - totalExcerptBytes;
-        const limit = Math.min(MAX_EXCERPT_FILE_BYTES, remaining);
-        const text = sanitizeForDisplay(readFileSync(absPath, "utf8")).slice(0, limit);
-        excerpts[relPath] = text;
-        totalExcerptBytes += Buffer.byteLength(text, "utf8");
-        excerptCount += 1;
-      } catch {
-        // Ignore unreadable optional excerpt files.
-      }
-    }
+    if (!CONTEXT_EXCERPT_RE.test(relPath)) continue;
+    addExcerpt(relPath);
   }
 
   const language: WorkspaceContextSummary["language"] =
@@ -212,7 +254,10 @@ export class OpenAICompatibleAdapter implements CodingAgentAdapter {
 
     const start = Date.now();
     const prompt = loadAgentPrompt("feature-engineer.md");
-    const workspace = collectWorkspaceContext(request.workspacePath);
+    const workspace = collectWorkspaceContext(
+      request.workspacePath,
+      extractPriorityExcerptPaths(request),
+    );
     const targetStack = resolveTargetStack({
       policy: request.policy,
       targetRepoPath: request.workspacePath,

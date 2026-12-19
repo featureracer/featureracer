@@ -384,7 +384,7 @@ export class FeatureRacerPipeline {
       let totalDurationMs = agentResult.durationMs;
 
       // Bounded test-driven self-repair loop for paid coding agents within maxBudgetUsd.
-      const maxRepairAttempts = adapter?.isPaid ? 2 : 0;
+      const maxRepairAttempts = adapter?.isPaid ? 3 : 0;
       for (let attempt = 1; attempt <= maxRepairAttempts; attempt += 1) {
         if (verificationOut.receipt.passed) break;
         const unsafeViolation = verificationOut.receipt.violations.some((v) =>

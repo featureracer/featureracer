@@ -8,6 +8,7 @@ import {
 import {
   applyWorkspaceEdits,
   collectWorkspaceContext,
+  extractPriorityExcerptPaths,
   type FileEditProposal,
   fetchWithTransientRetry,
   parseEditProposalJson,
@@ -58,7 +59,10 @@ export class AnthropicAdapter implements CodingAgentAdapter {
 
     const start = Date.now();
     const prompt = loadAgentPrompt("feature-engineer.md");
-    const workspace = collectWorkspaceContext(request.workspacePath);
+    const workspace = collectWorkspaceContext(
+      request.workspacePath,
+      extractPriorityExcerptPaths(request),
+    );
     const targetStack = resolveTargetStack({
       policy: request.policy,
       targetRepoPath: request.workspacePath,
