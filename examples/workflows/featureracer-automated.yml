@@ -49,6 +49,7 @@ jobs:
     timeout-minutes: 3
     permissions:
       contents: read
+      issues: read
     outputs:
       has_signal: ${{ steps.intake.outputs.has_signal }}
       packet: ${{ steps.intake.outputs.packet }}
